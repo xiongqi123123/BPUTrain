@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bputrain"
+version = "0.1.0"
+description = "Train neural networks on the D-Robotics RDK S600 BPU"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[tool.setuptools]
+packages = ["bputrain"]
+package-data = { bputrain = ["runtime.cc"] }

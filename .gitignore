@@ -1,0 +1,6 @@
+/Temp
+/.claude/worktrees/
+/.cache/
+__pycache__/
+*.egg-info/
+*.so
