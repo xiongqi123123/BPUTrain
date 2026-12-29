@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.1.0-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.1.1-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -68,6 +68,8 @@ x86 主机需要 Linux、PyTorch 和地瓜工具链 `hbdk4-compiler`；板子上
 ```bash
 python3 examples/mnist/compile.py mnist_train
 ```
+
+没有 `hbdk4-compiler` 也能试：从[发布页](https://github.com/xiongqi123123/BPUTrain/releases)下载编译好的 `mnist_train-rdk-s600.tar.gz`，在板子上解压后直接做第 3 步。
 
 **3. 训练**，把 `mnist_train/` 拷到板子上：
 
