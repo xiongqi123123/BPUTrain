@@ -1,8 +1,9 @@
-"""Time to 97% on MNIST, BPU against CPU, on the S600: same random weights, same batches (BPUTrain conda env).
+"""Time to 97% on MNIST, BPU against CPU or GPU: same random weights, same batches.
 
   export PYTHONPATH=.:examples
   python tests/bench_mnist.py bpu <mnist dir> <compiled dir> [seeds]
   OPENBLAS_NUM_THREADS=16 OMP_NUM_THREADS=1 python tests/bench_mnist.py cpu <mnist dir> - [seeds]
+  python tests/bench_mnist.py cuda <mnist dir> - [seeds]          any machine with an NVIDIA GPU, data already on it
 Times cover batch preparation and training, not the test after each epoch. "cores" is CPU time / wall time.
 """
 
@@ -21,17 +22,17 @@ import bputrain as bt
 LR, MOMENTUM, BATCH, EPOCHS, GOAL = 0.1, 0.9, 512, 5, 0.97
 
 
-def cpu(model, _):
+def pytorch(model, _):
     opt, ce = torch.optim.SGD(model.parameters(), lr=LR, momentum=MOMENTUM), torch.nn.CrossEntropyLoss()
 
     def step(x, y):
         opt.zero_grad()
-        ce(model(torch.from_numpy(x)), torch.from_numpy(y)).backward()
+        ce(model(torch.as_tensor(x)), torch.as_tensor(y)).backward()
         opt.step()
 
     def predict(x):
         with torch.no_grad():
-            return model(torch.from_numpy(x)).numpy()
+            return model(torch.as_tensor(x)).cpu().numpy()
 
     return step, predict
 
@@ -46,20 +47,28 @@ def bpu(model, trainer):
 if __name__ == "__main__":
     kind, data, compiled = sys.argv[1:4]
     x, y, xt, yt = load_mnist(data)
+    sync = torch.cuda.synchronize if kind == "cuda" else lambda: None
+    if kind == "cuda":
+        x, y, xt = (torch.from_numpy(a).cuda() for a in (x, y, xt))
+        print(torch.cuda.get_device_name(), "torch", torch.__version__)
     trainer = bt.Trainer(compiled) if kind == "bpu" else None
     rows = []
     for seed in range(int(sys.argv[4]) if len(sys.argv) > 4 else 5):
         torch.manual_seed(seed)
         rng = np.random.default_rng(seed)
-        step, predict = {"cpu": cpu, "bpu": bpu}[kind](build(), trainer)
+        model = build().cuda() if kind == "cuda" else build()
+        step, predict = (bpu if kind == "bpu" else pytorch)(model, trainer)
         accuracy = lambda: (predict(xt).argmax(-1) == yt).mean()
         before, wall, busy, goal = accuracy(), 0.0, 0.0, None
         for epoch in range(EPOCHS):
             t, c = time.perf_counter(), time.process_time()
             order = rng.permutation(len(x))
+            if kind == "cuda":
+                order = torch.from_numpy(order).cuda()
             for i in range(0, len(x) - BATCH + 1, BATCH):
                 b = order[i:i + BATCH]
                 step(x[b], y[b])
+            sync()
             wall, busy = wall + time.perf_counter() - t, busy + time.process_time() - c
             acc = accuracy()
             if goal is None and acc >= GOAL:

@@ -1,4 +1,4 @@
-"""bt.Trainer: train on the RDK S600 with what bt.compile wrote. Needs numpy, g++ and the board's hobot libraries.
+"""bt.Trainer: train on an RDK board with what bt.compile wrote. Needs numpy, g++ and the board's hobot libraries.
 
     t = bt.Trainer("mnist_train")
     loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats, y: (batch,) class indices; batch is fixed by bt.compile
