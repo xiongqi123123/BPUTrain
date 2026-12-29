@@ -34,7 +34,8 @@ BPUTrain has two halves. The **compiler** turns a PyTorch model into a graph tha
 
 ```python
 # x86 host
-bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9), example=(x, y), out="mnist_train")
+bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9),
+           example=(x, y), out="mnist_train")
 
 # RDK
 t = bt.Trainer("mnist_train")

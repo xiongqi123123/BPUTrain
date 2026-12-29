@@ -34,7 +34,8 @@ BPUTrain 分两部分：**编译端**把一个 PyTorch 模型变成一张“训�
 
 ```python
 # 编译端，x86 主机
-bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9), example=(x, y), out="mnist_train")
+bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9),
+           example=(x, y), out="mnist_train")
 
 # 板端，RDK
 t = bt.Trainer("mnist_train")
