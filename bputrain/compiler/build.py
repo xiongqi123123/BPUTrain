@@ -1,0 +1,31 @@
+"""HBIR graph -> HBM file."""
+
+import os
+import tempfile
+
+from hbdk4.compiler import compile, convert, leap, link, load, save, statistics
+from hbdk4.compiler.extra_apis import llm_convert
+
+
+def build(graph, inputs, outputs, path, target, jobs):
+    """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, all f16; outputs: names."""
+    m = leap.leap_export(graph, *[leap.TensorType(list(s), leap.float16) for s in inputs.values()],
+                         name=os.path.basename(path)[:-4]).module
+    for a, k in zip(m[0].inputs, inputs):
+        a.name = k
+    for a, k in zip(m[0].outputs, outputs):
+        a.name = k
+    with tempfile.TemporaryDirectory() as d:
+        save(m, os.path.join(d, "m.bc"))
+        m = load(os.path.join(d, "m.bc"))
+        # same flags as the SDK's LLM flow, the only one that uses the dynamic int8 matmul
+        m._llm_extra, m._high_precision_qpp, m._skip_move_cpu_ops_pass = True, False, True
+        m = llm_convert(m, march=target.march, rmsnorm_version="cuda_hp", softmax_version="skip")
+        m._use_f16_quant_dequant_on_vae_always = True
+        m = convert(m, march=target.march, enable_vpu=True, enable_spu=False)
+        if cpu := sorted({str(k) for s in statistics(m) for k in s if "hbtl" in str(k)}):
+            raise RuntimeError(f"{path}: these ops would run on the CPU: {cpu}")
+        hbo = compile(m, march=target.march, path=os.path.join(d, "m.hbo"), opt=2, jobs=jobs, progress_bar=False,
+                      input_no_padding=True, output_no_padding=True, enable_hpc=True, core_num=1,
+                      max_l2m_size=target.l2m * 2**20)
+        link([hbo], path)

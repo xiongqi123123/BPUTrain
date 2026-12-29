@@ -33,12 +33,22 @@ class Residual(nn.Module):  # not a plain chain: a skip connection, functional r
         return self.out(h + nn.functional.relu(self.mid(h)))
 
 
+class Scalar(nn.Module):  # arithmetic with plain numbers
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = nn.Linear(100, 200), nn.Linear(200, 5)
+
+    def forward(self, x):
+        return self.b(nn.functional.relu(self.a(x * 0.5 - 0.1)) * 1.5 + 0.25)
+
+
 MODELS = {  # model, input shape, batch, classes, momentum
     "mnist": (lambda: mlp(784, 1024, 1024, 10), (784,), 512, 10, 0.9),
     "small": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9),
     "deep": (lambda: mlp(784, 512, 512, 512, 512, 10), (784,), 256, 10, 0.9),
     "nobias": (lambda: mlp(784, 512, 10, bias=False), (784,), 512, 10, 0.0),
     "residual": (Residual, (10, 10), 100, 7, 0.9),
+    "scalar": (Scalar, (100,), 64, 5, 0.9),
 }
 
 

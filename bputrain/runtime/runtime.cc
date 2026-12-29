@@ -1,4 +1,4 @@
-// Board side of bputrain (C ABI, called from trainer.py): runs step.hbm and predict.hbm with all training state in BPU
+// Board side of bputrain (C ABI, called from session.py): runs step.hbm and predict.hbm with all training state in BPU
 // memory. Every state tensor has two buffers: a step reads one, writes the other, then they swap, so weights are never
 // copied. The CPU only touches a state buffer in bt_state.
 #include <hobot/dnn/hb_dnn.h>

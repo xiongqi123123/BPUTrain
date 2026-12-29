@@ -39,7 +39,7 @@ def check(d):
     for i in range(len(ref["losses"])):
         losses.append(t.step(x[i % len(x)], y[i % len(x)], lr=lr))
         if i == 0:  # momentum starts at 0, so v is the gradient; without momentum recover it from the update
-            g = [cos(t._state(f"v{j}") if t.meta["momentum"] else w0[j] - w, ref[f"g{j}"])
+            g = [cos(t._session.read(f"v{j}", w.shape) if t.meta["slots"] else w0[j] - w, ref[f"g{j}"])
                  for j, w in enumerate(t.state_dict().values())]
     w1 = list(t.state_dict().values())
     move = [cos(w1[j] - w0[j], ref[f"w{j}"] - w0[j]) for j in range(len(names))]

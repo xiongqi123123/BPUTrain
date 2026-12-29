@@ -1,9 +1,8 @@
 """Time to 97% on MNIST, BPU against CPU or GPU: same random weights, same batches.
 
-  export PYTHONPATH=.:examples
-  python tests/bench_mnist.py bpu <mnist dir> <compiled dir> [seeds]
-  OPENBLAS_NUM_THREADS=16 OMP_NUM_THREADS=1 python tests/bench_mnist.py cpu <mnist dir> - [seeds]
-  python tests/bench_mnist.py cuda <mnist dir> - [seeds]          any machine with an NVIDIA GPU, data already on it
+  python3 bench.py bpu <mnist dir> <compiled dir> [seeds]
+  OPENBLAS_NUM_THREADS=16 OMP_NUM_THREADS=1 python3 bench.py cpu <mnist dir> - [seeds]
+  python3 bench.py cuda <mnist dir> - [seeds]          any machine with an NVIDIA GPU, data already on it
 Times cover batch preparation and training, not the test after each epoch. "cores" is CPU time / wall time.
 """
 
@@ -14,8 +13,8 @@ import time
 
 import numpy as np
 import torch
-from mnist_compile import build
-from mnist_train import load_mnist
+from compile import build
+from train import load_mnist
 
 import bputrain as bt
 

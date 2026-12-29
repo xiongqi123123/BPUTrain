@@ -1,4 +1,4 @@
-"""Step 2, on the RDK: python3 mnist_train.py <out dir of mnist_compile.py> <dir with the four MNIST .gz files>"""
+"""Step 2, on the RDK: python3 train.py <out dir of compile.py> <dir with the four MNIST .gz files>"""
 
 import gzip
 import os

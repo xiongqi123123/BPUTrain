@@ -21,85 +21,64 @@
 </p>
 
 <p align="center">
-  <a href="#why">Why</a> ·
-  <a href="#how-fast">How fast</a> ·
+  <a href="#examples">Examples</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#api">API</a> ·
   <a href="#support">Support</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="#adding-an-operator">Adding an operator</a>
+  <a href="#contributing">Contributing</a>
 </p>
 
-BPUTrain has two halves. The **compiler** turns a PyTorch model into a graph that performs one training step; the **runtime** executes it over and over on the RDK. The weights stay in BPU memory and really change at every step, nothing is recompiled, and no operator in the graph falls back to the CPU.
+The BPU is the strongest compute unit on an RDK, but the official toolchain only targets inference. BPUTrain lets it train as well: a PyTorch model is compiled into a **training package** on an x86 host and executed over and over on the board. The weights are updated in BPU memory, nothing is recompiled, and no operator falls back to the CPU.
 
 ```python
-# x86 host
+import bputrain as bt
+
+# x86 host: compile
 bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9),
            example=(x, y), out="mnist_train")
 
-# RDK
+# RDK: train
 t = bt.Trainer("mnist_train")
 loss = t.step(x, y, lr=0.1)
 ```
 
-## Why
+The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [maderix/ANE](https://github.com/maderix/ANE), which trains on the Apple Neural Engine.
 
-The BPU is the strongest compute unit on an RDK, but the official toolchain is built for inference: train a model elsewhere, quantize it, compile it, run it on the board. Training or fine-tuning on the board itself is left to the CPU, which is slow and leaves no CPU for anything else.
+## Examples
 
-BPUTrain tries another way: if the BPU can multiply matrices, it can compute gradients too. The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [maderix/ANE](https://github.com/maderix/ANE), which trains on the Apple Neural Engine.
-
-## How fast
-
-MNIST, a 784-1024-1024-10 fully connected network, batch 512, SGD with momentum. All three start from the same 5 sets of random weights and see the same batches; the numbers are averages:
-
-| | Time to 97% | 5 epochs (585 steps) | Accuracy after 5 epochs | CPU used |
-| --- | --- | --- | --- | --- |
-| CPU: RDK S600, 18 cores, fastest thread setting | 7.98 s | 11.72 s | 97.74% | 15.9 cores |
-| **BPU: RDK S600, one BPU core** | **0.78 s** | **1.21 s** | 97.76% | 0.5 cores |
-| GPU: one NVIDIA A800 80GB | 0.31 s | 0.45 s | 97.75% | 1.0 core |
-
-The CPU and GPU run PyTorch in f32. Times include batch preparation but not the test after each epoch; the GPU has its data in GPU memory beforehand. [`tests/bench_mnist.py`](tests/bench_mnist.py) reproduces them.
+| Example | Model | Status |
+| --- | --- | --- |
+| [MNIST handwritten digits](examples/mnist/README.en.md) | 3-layer fully connected network | ✅ |
+| Image classification | small CNN | next release |
 
 ## Quick start
 
-### 1. Install
-
-On both the x86 host and the board:
+**1. Install**, on both the x86 host and the board:
 
 ```bash
 git clone https://github.com/xiongqi123123/BPUTrain.git
 cd BPUTrain && pip install -e .
 ```
 
-| | Needs |
-| --- | --- |
-| x86 host | x86-64 Linux, PyTorch (tested with 2.8), the D-Robotics toolchain `hbdk4-compiler` (tested with 4.14.1a2) |
-| Board | a [supported RDK](#support), `g++`, and the hobot libraries that come with the system; no PyTorch |
+The x86 host needs Linux, PyTorch and the D-Robotics toolchain `hbdk4-compiler`. The board needs `g++`, but not PyTorch.
 
-### 2. Compile
+**2. Compile**, on the x86 host, about 3 minutes:
 
 ```bash
-python3 examples/mnist_compile.py mnist_train
+python3 examples/mnist/compile.py mnist_train
 ```
 
-This takes about 3 minutes. Copy the resulting `mnist_train/` to the board.
-
-### 3. Train on the board
+**3. Train**, after copying `mnist_train/` to the board:
 
 ```bash
 mkdir -p data && for f in train-images-idx3 train-labels-idx1 t10k-images-idx3 t10k-labels-idx1; do
   curl -fo data/$f-ubyte.gz https://dataset.bj.bcebos.com/mnist/$f-ubyte.gz
 done
-python3 examples/mnist_train.py mnist_train data
+python3 examples/mnist/train.py mnist_train data
 ```
 
-```
-epoch 1: 0.24 s, last loss 0.1695, test accuracy 94.28%
-...
-epoch 5: 0.24 s, last loss 0.0521, test accuracy 97.67%
-```
-
-The first run spends a few seconds compiling `runtime.cc`. The trained weights are saved as `mnist.npz` and load straight back into PyTorch:
+The trained weights are saved as `mnist.npz` and load back into PyTorch:
 
 ```python
 model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").items()})
@@ -107,66 +86,72 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 ## API
 
-This is the whole public interface; anything starting with an underscore is internal.
-
 **`bt.compile(model, loss, optimizer, example, out, jobs=16)`**, on the x86 host
 
-- `model`: an ordinary `nn.Module`. Training starts from its current weights, so loading pretrained weights before compiling gives you fine-tuning.
-- `loss`, `optimizer`: currently `nn.CrossEntropyLoss()` and `bt.SGD(momentum=...)`.
+- `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
+- `loss`, `optimizer`: see [Support](#support).
 - `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time.**
-- `out`: output directory with `step.hbm`, `predict.hbm`, `init.npz` and `meta.json`.
+- `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
 
 **`bt.Trainer(path)`**, on the board
 
 | Method | What it does |
 | --- | --- |
-| `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` holds integer class labels; `lr` may change at every step and means the same as in `torch.optim.SGD` |
+| `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` holds integer class labels; `lr` may change at every step |
 | `predict(x)` | Returns logits for any number of samples |
-| `save(path)` / `load(path)` | Saves or loads f32 weights, named and shaped like `model.state_dict()`. Momentum is not included and restarts from 0 after loading |
-| `state_dict()` | Returns the same weights as numpy arrays |
+| `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. Momentum restarts from 0 after loading |
+| `state_dict()` | Returns the weights as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
 
 ## Support
 
-| Hardware | Status |
-| --- | --- |
-| RDK S600 | ✅ single core |
-| Other RDKs | planned |
-
 | | Supported | Planned |
 | --- | --- | --- |
-| Layers | `Linear`, `ReLU`, `Flatten`, tensor add, subtract and multiply (e.g. residual connections) | convolution, operators for Transformers |
+| Hardware | RDK S600 | other RDKs |
+| Layers | `Linear`, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | convolution, Transformers |
 | Loss | `CrossEntropyLoss`, 2–100 classes | |
 | Optimizer | SGD, with or without momentum | Adam |
 | Parallelism | single core | multiple cores |
 
-| Example | Model | Code |
-| --- | --- | --- |
-| MNIST handwritten digits | 3-layer fully connected network | [compile](examples/mnist_compile.py) · [train](examples/mnist_train.py) |
-
-An unsupported operator is reported by name before compilation starts; it is never moved to the CPU silently.
+An unsupported operator is reported by name before compilation starts.
 
 ## How it works
 
-- **Training graph**: PyTorch traces forward and backward, [`compiler.py`](bputrain/compiler.py) translates each operator into BPU operators and appends the weight update. If any operator would run on the CPU, compilation stops with an error.
-- **Matrix multiplication**: both operands are quantized to int8 inside the graph, with one scale per row, and the result is f16. That is why the weights can change at every step without recompiling.
-- **Weight update**: weights are f16, plus an f16 residual that keeps what each step rounded away and adds it back in the next one (Kahan summation). With f16 alone, training barely moves at small learning rates; with the residual it matches f32.
-- **Loss**: the toolchain runs `log` on the CPU, so it is solved iteratively with `exp` and reciprocals.
-- **Runtime**: every weight has two buffers in BPU memory that swap roles at each step, so nothing is copied ([`runtime.cc`](bputrain/runtime.cc)). A finished task is released only after the next one has run, which avoids mapping the memory again for every step.
+1. PyTorch traces the forward and backward pass of the model. BPUTrain translates every operator into BPU operators, appends the weight update, and compiles all of it into one graph that performs a training step.
+2. Both operands of a matrix multiplication are quantized inside the graph, so the weights can change at every step without recompiling.
+3. Weights are stored in f16. What a step rounds away is kept and added back in the next one, so small learning rates work too.
 
-## Adding an operator
+## Contributing
 
-1. Write a small model that uses it and add it to `MODELS` in `tests/compile_models.py`.
-2. Compile it. The error lists the missing operators, including those used by the backward pass.
-3. Add a BPU implementation to the `ops` table in `_lower` in `compiler.py`.
-4. Compile again and check on the board: first every layer's gradient against PyTorch, then the weights after 40 training steps.
-
-```bash
-python3 tests/compile_models.py out reject   # x86 host: unsupported models must be refused
-python3 tests/compile_models.py out small    # x86 host: compile a test model
-python3 tests/check_models.py out/small      # board: check it
 ```
+bputrain/
+├── api.py          public interface
+├── compiler/       PyTorch model -> training package
+│   ├── ops/        operators, one file per family
+│   └── optim/      optimizers, one file each
+├── runtime/        runs a training package on the board
+└── targets.py      the boards and the format of a training package
+examples/           one directory per example
+tests/              checks against PyTorch
+```
+
+To add an operator:
+
+1. In `bputrain/compiler/ops/`, open the file of its family and register one function each for forward and backward:
+
+   ```python
+   @op("aten.relu.default")
+   def relu(x):
+       return hbir.relu(x)
+   ```
+
+2. Add a small model that uses it to `MODELS` in `tests/compile_models.py`, compile it, and check its gradients and weights against PyTorch on the board:
+
+   ```bash
+   python3 tests/compile_models.py out <model>    # x86 host
+   python3 tests/check_models.py out/<model>      # board
+   ```
 
 ## License
 

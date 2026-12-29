@@ -1,4 +1,4 @@
-"""Step 1, on an x86 host with torch and hbdk4: python3 mnist_compile.py <out dir>"""
+"""Step 1, on an x86 host with torch and hbdk4: python3 compile.py <out dir>"""
 
 import sys
 
