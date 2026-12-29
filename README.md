@@ -121,3 +121,7 @@ PYTHONPATH=. python3 tests/compile_models.py out reject   # 编译端：不支�
 PYTHONPATH=. python3 tests/compile_models.py out small    # 编译端：编译一个测试模型
 PYTHONPATH=. python3 tests/check_models.py out/small      # 板端：核对
 ```
+
+## 许可证
+
+[Apache-2.0](LICENSE)

@@ -7,6 +7,7 @@ name = "bputrain"
 version = "0.1.0"
 description = "Train neural networks on the D-Robotics RDK S600 BPU"
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = ["numpy"]
 
