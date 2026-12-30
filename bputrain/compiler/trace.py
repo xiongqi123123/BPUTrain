@@ -87,6 +87,12 @@ def norms(model):
     return found
 
 
+def _held(model):
+    """The buffers of a model and the tensors that are plain attributes of its modules, by name."""
+    return {f"{n}.{k}".lstrip("."): v for n, m in model.named_modules() for k, v in {**vars(m), **m._buffers}.items()
+            if isinstance(v, torch.Tensor)}
+
+
 def trace(model, loss, x, ys):
     """Two graphs. backward(params, x, ys) returns loss(output of the model, ys) and its gradients, and for each of norms the
     mean and 1 / sqrt(variance + eps) of the batch. predict(params, statistics, x) uses their running statistics.
@@ -125,8 +131,11 @@ def trace(model, loss, x, ys):
     model.train()
     for name, m in keep.items():
         m.forward = batch_only(name, m)
-    old = dict(model.named_buffers())
+    old = _held(model)
     back = record(backward, list(params), x, ys)
-    if new := [n for n, b in model.named_buffers() if b is not old.get(n)]:
-        raise NotImplementedError(f"{', '.join(new)}: the model changes this buffer in training, only BatchNorm can")
+    read = [getattr(g, n.target) for g in (back, forward) for n in g.graph.nodes if n.op == "get_attr"]
+    buffers, new = dict(model.named_buffers()), _held(model)
+    if lost := [k for k in {**old, **new} if new.get(k) is not old.get(k) and (
+            k in buffers or any(old.get(k) is r for r in read))]:
+        raise NotImplementedError(f"{', '.join(lost)}: the model changes this tensor in training, only BatchNorm can")
     return back, forward, counts

@@ -311,9 +311,9 @@ class Noise(nn.Linear):
 
 
 class Average(nn.Linear):  # subtracts a running mean of its own
-    def __init__(self, a, b, inplace):
+    def __init__(self, a, b, inplace, buffer=True):
         super().__init__(a, b)
-        self.register_buffer("mean", torch.zeros(a))
+        self.mean = nn.Buffer(torch.zeros(a)) if buffer else torch.zeros(a)
         self.inplace = inplace
 
     def forward(self, x):
@@ -351,7 +351,8 @@ def reject():
         ("elu.default with (1000000.0", nn.Sequential(nn.Linear(16, 4), nn.ELU(1e6)), ce, x),
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
-        ("mean: the model changes this buffer", Average(16, 4, False), ce, x),
+        ("mean: the model changes this tensor", Average(16, 4, False), ce, x),
+        ("mean: the model changes this tensor", Average(16, 4, False, buffer=False), ce, x),
         ("mutate a captured Tensor", Average(16, 4, True), ce, x),
         ("does not depend on: ['bias']", Idle(16, 4), ce, x),
         ("0.weight", frozen, ce, x),
