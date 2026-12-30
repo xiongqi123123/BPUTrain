@@ -3,6 +3,7 @@ compiled and all of it takes less than a minute; how fast they are and how a tra
 
   PYTHONPATH=. python3 tests/check_ops.py [case]...
 Fails if a gradient has cos < 0.9999 to autograd, or if hbdk4 would put an operator on the CPU. A new operator needs a case.
+Small gradients count as much as large ones in the cases called "background": there every element must be within 1%.
 """
 
 import os
@@ -22,6 +23,7 @@ compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5)
     "sigmoid": lambda x, y, u, v: x.sigmoid() + y,
     "silu": lambda x, y, u, v: F.silu(x),
+    "softplus": lambda x, y, u, v: F.softplus(u * 3) ** 2 + F.softplus(v, 2),
     "swish": lambda x, y, u, v: x * x.sigmoid() + y.sigmoid() * y * 2 + x * y.sigmoid(),
     "silu 3-D": lambda x, y, u, v: F.silu(u),
     "arithmetic": lambda x, y, u, v: (x * 2 - y / 3 + 1) * (0.5 - y) - x.neg(),
@@ -97,6 +99,15 @@ CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and
     "max pool 5x3": lambda x, y, u, v: F.max_pool2d(x, (5, 3), (1, 2), (2, 1)) * y[..., :4],
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
+    "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),
+    "mse_loss": lambda x, y, u, v: F.mse_loss(u, v, reduction="sum"),
+    "bce_with_logits": lambda x, y, u, v: F.binary_cross_entropy_with_logits(u * 4, v.clamp(0, 1), reduction="sum"),
+    "bce_with_logits, weights": lambda x, y, u, v: F.binary_cross_entropy_with_logits(
+        u, v.clamp(0, 1), v**2, reduction="none", pos_weight=few + 1.0),
+    # a detector: nearly all places are background with a probability of 0.001
+    "background": lambda x, y, u, v: F.binary_cross_entropy_with_logits(u - 7, (v > 2).float(), reduction="sum"),
+    "background, pos_weight": lambda x, y, u, v: F.binary_cross_entropy_with_logits(
+        u - 7, (v > 2).float(), reduction="sum", pos_weight=torch.tensor(3.0)),
     "log_softmax": lambda x, y, u, v: F.log_softmax(u * 2, -1),
 }
 
@@ -141,11 +152,14 @@ def check(name):
         pass
     names = [i.name for i in converted[0].inputs]
     out = converted[0].feed({k: x.numpy().astype(np.float16).reshape(lift(x.shape)) for k, x in inputs.items() if k in names})
-    cos = []
+    cos, off = [], 0
     for i, r in zip(used[1:], want[1:]):  # the loss may happen to be near 0
         a, b = np.asarray(out[f"o{i}"], np.float64).ravel(), r.double().numpy().ravel()
         cos.append(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
-    print("PASS" if min(cos) > 0.9999 else "FAIL", f"{name}: gradient cos", *(f"{c:.6f}" for c in cos))
+        if name.startswith("background"):
+            off = max(off, np.max(np.abs(a - b) / np.abs(b)))
+    print("PASS" if min(cos) > 0.9999 and off < 0.01 else "FAIL", f"{name}: gradient cos", *(f"{c:.6f}" for c in cos),
+          *([f"elements within {off:.2%}"] if off else []))
 
 
 def run(name):  # in a process of its own: hbdk4 may crash

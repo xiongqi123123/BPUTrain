@@ -4,10 +4,10 @@
     bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9), example=(x, y), out="mnist_train")
 
     t = bt.Trainer("mnist_train")
-    loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats, y: (batch,) class indices; batch is fixed by bt.compile
+    loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats, y: as in example; the shapes are fixed by bt.compile
     for x, y in bt.prefetch(batches):       # prepares the next batch while the BPU works
         loss = t.step(x, y, lr=0.1)
-    logits = t.predict(x)           # any number of samples
+    logits = t.predict(x)           # what the model returns, for any number of samples
     t.save("mnist.npz")             # float32, keyed and shaped like model.state_dict()
     t.load("mnist.npz")             # the optimizer restarts from zero, e.g. momentum
 
@@ -27,31 +27,80 @@ from .runtime import Session
 from .targets import FORMAT, TARGETS
 
 
-def compile(model, loss, optimizer, example, out, jobs=16):
+def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
 
     Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. The cores of
     the BPU share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600. Each core
     normalizes its own share, so batch normalization works as in PyTorch with one process per GPU.
+
+    loss is nn.CrossEntropyLoss() or any loss(output, y): output is what the model returns in training, y one tensor or a
+    list of tensors, as in example, and the first dimension of all is the batch. Labels arrive as f16 numbers, which hold
+    integers up to 2048. Every core computes the loss of its own share, so it must be a sum over the samples, not a mean.
+    Divide by what depends on the whole batch, such as the number of objects, when you prepare y.
+    The BPU computes loss_scale * loss, for gradients that f16 cannot hold otherwise (below 6e-5); the training is the same.
     """
+    import torch
     from torch import nn
+    from torch.utils._pytree import tree_leaves
 
     from . import compiler
 
-    if type(loss) is not nn.CrossEntropyLoss or loss.weight is not None or loss.label_smoothing:
-        raise NotImplementedError(f"loss {loss}: only a plain nn.CrossEntropyLoss() is supported")
     if not isinstance(optimizer, compiler.Optimizer):
         raise NotImplementedError(f"optimizer {optimizer}: use one of bputrain, such as bt.SGD or bt.Adam")
     if frozen := [n for n, p in model.named_parameters() if not p.requires_grad]:
         raise NotImplementedError(f"frozen parameters are not supported: {frozen}")
-    x, y = example[0].detach().float().cpu(), example[1].cpu()
-    if y.shape != x.shape[:1] or y.is_floating_point():
-        raise ValueError(f"example y must hold one class index per sample, got {y.dtype} {tuple(y.shape)}")
-    model = copy.deepcopy(model).float().cpu()
-    classes = model.eval()(x).shape[-1]
-    if not 2 <= classes <= 100:
-        raise NotImplementedError(f"{classes} classes: 2 to 100 are supported")  # range of log in compiler/ops/loss.py
-    compiler.write_package(model, loss.reduction, optimizer, x, y, classes, out, jobs)
+    model, x, y = copy.deepcopy(model).float().cpu(), example[0].detach().float().cpu(), example[1]
+    with torch.no_grad():
+        output, outs = copy.deepcopy(model).train()(x), model.eval()(x)
+    single = {"y": isinstance(y, torch.Tensor), "outs": isinstance(outs, torch.Tensor)}
+    ys, outs = [y] if single["y"] else y, [outs] if single["outs"] else outs
+    for name, tensors in ("example y", ys), ("what the model returns", [*tree_leaves(output), *outs]):
+        if not all(isinstance(v, torch.Tensor) and v.shape[:1] == x.shape[:1] for v in tensors):
+            raise ValueError(f"{name} must be a tensor or a list of tensors, the first dimension of each being the batch")
+
+    classes, scale = None, 1 / loss_scale
+    if type(loss) is nn.CrossEntropyLoss:
+        if loss.weight is not None or loss.label_smoothing or loss.ignore_index >= 0 or loss.reduction == "none":
+            raise NotImplementedError(f"loss {loss}: only a plain nn.CrossEntropyLoss() is supported")
+        if not isinstance(output, torch.Tensor) or not single["y"] or y.shape != x.shape[:1] or y.is_floating_point():
+            raise ValueError(f"{loss} needs a model with one output, and one class index per sample as example y")
+        classes = output.shape[-1]
+        if not 2 <= classes <= 100:
+            raise NotImplementedError(f"{classes} classes: 2 to 100 are supported")  # range of log in compiler/ops/loss.py
+        if loss.reduction == "mean":
+            scale /= len(x)
+        loss = compiler.cross_entropy(classes)
+    elif isinstance(loss, nn.Module) and any(True for _ in loss.parameters()):
+        raise NotImplementedError(f"loss {loss}: a loss with parameters of its own is not supported")
+    if loss_scale != 1 and (loss_scale < 1 or scale < 2**-14):
+        raise ValueError(f"loss_scale {loss_scale}: f16 needs 1 to 16384, divided by the batch size for a mean")
+
+    def total(output, ys):
+        value = loss(output, ys[0] if single["y"] else ys)
+        if not isinstance(value, torch.Tensor) or value.ndim:
+            raise ValueError("the loss must return one number, a tensor without dimensions")
+        return value if loss_scale == 1 else value * loss_scale
+
+    ys = [v.detach().float().cpu() for v in ys]
+    if len(x) > 1:
+        _check_sum(total, output, ys, len(x) // 2)
+        _check_sum(total, output, [torch.rand_like(v) for v in ys], len(x) // 2)  # zeros may hide a division by their sum
+    compiler.write_package(model, total, scale, optimizer, x, ys, out, jobs, [list(v.shape) for v in outs],
+                           single=single, classes=classes)
+
+
+def _check_sum(loss, output, ys, half):
+    """The loss of a batch must be the sum of those of its halves. Random numbers stand for the output of the model."""
+    import torch
+    from torch.utils._pytree import tree_map
+
+    output = tree_map(torch.rand_like, output)
+    whole, first, second = (loss(*tree_map(lambda v: v[part], (output, ys)))
+                            for part in (slice(None), slice(half), slice(half, None)))
+    if not torch.isclose(whole, first + second, rtol=1e-3, equal_nan=True):
+        raise ValueError(f"the loss must be a sum over the samples, as with reduction='sum': for a batch it is {whole:.6g}, "
+                         f"for its halves {first:.6g} and {second:.6g}")
 
 
 def prefetch(batches):
@@ -75,7 +124,8 @@ class Trainer:
         if self.meta.get("format", 1) != FORMAT:
             raise RuntimeError(f"{path} has format {self.meta.get('format', 1)}, this bputrain reads {FORMAT}: "
                                "compile it again")
-        self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"])
+        self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"],
+                                self.meta["classes"] or 0)
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
                 self._session.write(k, init[k])
@@ -83,31 +133,39 @@ class Trainer:
         self._counters = dict(self.meta["counters"])
 
     def step(self, x, y, lr):
-        """One training step; returns the loss before it, reduced as the nn.CrossEntropyLoss given to compile()."""
-        x, y = np.ascontiguousarray(x, np.float32), np.asarray(y)
-        if list(x.shape) != self.meta["x"] or y.shape != x.shape[:1] or y.dtype.kind not in "iu":
-            raise ValueError(f"expected x {self.meta['x']} and one integer label per sample, got x {list(x.shape)}, "
-                             f"y {list(y.shape)} {y.dtype}")
-        self._steps += 1
-        self._counters = {k: n + 1 for k, n in self._counters.items()}
+        """One training step; returns the loss before it. y: one array or a list of them, as in the example for compile()."""
+        x, ys = np.ascontiguousarray(x, np.float32), [np.asarray(v) for v in ([y] if self.meta["single"]["y"] else y)]
+        got, want = [list(v.shape) for v in (x, *ys)], [self.meta["x"], *self.meta["y"]]
+        if got != want:
+            raise ValueError(f"expected x {want[0]} and y {want[1:]}, got x {got[0]} and y {got[1:]}")
+        for v in ys:
+            if self.meta["classes"]:  # their range is checked in runtime.cc: here it would take 2% of a step of a small model
+                if v.dtype.kind not in "iu":
+                    raise ValueError(f"y must hold integer class labels, got {v.dtype}")
+            elif v.dtype.kind in "iu" and (v.min() < -2048 or v.max() > 2048):
+                raise ValueError("y has integers beyond 2048, which f16 cannot hold")
+        steps = self._steps + 1
         if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
             b1, b2 = self.meta["betas"]
-            lr *= math.sqrt((1 - b2**self._steps) / (1 - b2)) / (1 - b1**self._steps)
-        return self._session.step(x, np.ascontiguousarray(y, np.int64), lr) * self.meta["loss_scale"]
+            lr *= math.sqrt((1 - b2**steps) / (1 - b2)) / (1 - b1**steps)
+        loss = self._session.step(x, [np.ascontiguousarray(v, np.float32) for v in ys], [lr])
+        self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
+        return loss * self.meta["scale"]
 
     def predict(self, x):
-        """Logits (samples, classes) for any number of samples."""
+        """What the model returns in evaluation, e.g. logits, for any number of samples."""
         x, (batch, *shape) = np.ascontiguousarray(x, np.float32), self.meta["x"]
         if list(x.shape[1:]) != shape:
             raise ValueError(f"expected x [any, {', '.join(map(str, shape))}], got {list(x.shape)}")
-        out = np.empty((len(x), self.meta["classes"]), np.float32)
+        outs = [np.empty((len(x), *s[1:]), np.float32) for s in self.meta["outs"]]
         for i in range(0, len(x), batch):
             part = x[i:i + batch]
             n = len(part)
             if n < batch:
                 part = np.concatenate([part, np.zeros([batch - n, *shape], np.float32)])
-            out[i:i + n] = self._session.predict(part, self.meta["classes"])[:n]
-        return out
+            for out, new in zip(outs, self._session.predict(part, self.meta["outs"])):
+                out[i:i + n] = new[:n]
+        return outs[0] if self.meta["single"]["outs"] else outs
 
     def state_dict(self):
         """float32 weights and running statistics as numpy arrays, keyed and shaped like model.state_dict()."""

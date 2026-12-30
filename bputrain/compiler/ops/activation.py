@@ -35,6 +35,16 @@ def sigmoid_backward(n, grad, y):  # from x: where y is close to 1, too little i
     return hbir.mul(grad, hbir.mul(y, hbir.sub(const(1), y)) if x is None else lut(torch.sigmoid, x, derivative=True))
 
 
+@op("aten.softplus.default")
+def softplus(x, beta=1, threshold=20):
+    return lut(torch.nn.functional.softplus, x, beta, threshold)
+
+
+@op("aten.softplus_backward.default")
+def softplus_backward(grad, x, beta, _):
+    return hbir.mul(grad, hbir.sigmoid(x if beta == 1 else hbir.mul(x, const(beta))))
+
+
 @op("aten.silu.default")
 def silu(x):  # hbir.swish is off by up to 12% where the result is small
     return lut(torch.nn.functional.silu, x)

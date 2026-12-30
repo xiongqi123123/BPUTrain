@@ -2,10 +2,32 @@
 
 import torch
 from torch import nn
+from torch._decomp import get_decompositions
 from torch.func import functional_call, functionalize, grad_and_value, vjp
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.subgraph_rewriter import replace_pattern_with_filters
 from torch.nn.modules.batchnorm import _BatchNorm
+from torch.overrides import TorchFunctionMode
+
+F = nn.functional
+SIMPLER = get_decompositions([torch.ops.aten.mse_loss, torch.ops.aten.mse_loss_backward])
+
+
+def bce_with_logits(x, t, weight=None, size_average=None, reduce=None, reduction="mean", pos_weight=None):
+    """PyTorch computes log(exp(a) + exp(b)), whose small gradients f16 loses. That of softplus(x) - t * x is sigmoid(x) - t."""
+    if size_average is not None or reduce is not None:
+        reduction = nn._reduction.legacy_get_string(size_average, reduce)
+    if pos_weight is None:
+        each = F.softplus(x) - t * x
+    else:
+        each = (1 + (pos_weight - 1) * t) * F.softplus(x) - pos_weight * t * x
+    each = each if weight is None else each * weight
+    return each if reduction == "none" else each.sum() if reduction == "sum" else each.mean()
+
+
+class _ForF16(TorchFunctionMode):
+    def __torch_function__(self, f, types, args=(), kwargs=None):
+        return (bce_with_logits if f is F.binary_cross_entropy_with_logits else f)(*args, **(kwargs or {}))
 
 
 # whose gradients make_fx records as several operators; record makes one of them again
@@ -13,7 +35,8 @@ WHOLE = {torch.ops.aten.silu_backward.default: nn.functional.silu, torch.ops.ate
 
 
 def _expand(f, *args):
-    gm = make_fx(functionalize(f, remove="mutations"))(*args)  # no operator that writes into its input
+    with _ForF16():
+        gm = make_fx(functionalize(f, remove="mutations"), SIMPLER)(*args)  # no operator that writes into its input
     gm.graph.eliminate_dead_code()
     return gm
 
@@ -30,6 +53,11 @@ def record(f, *args):
     return gm
 
 
+def cross_entropy(classes):
+    """nn.CrossEntropyLoss for labels that arrive as f16 numbers. A mean would push the gradients into the subnormal range."""
+    return lambda out, y: F.cross_entropy(out, (y[..., None] == torch.arange(classes)).float(), reduction="sum")
+
+
 def norms(model):
     """The batch normalizations that keep running statistics, by name."""
     found = {n: m for n, m in model.named_modules() if isinstance(m, _BatchNorm) and m.track_running_stats}
@@ -39,9 +67,9 @@ def norms(model):
     return found
 
 
-def trace(model, x, y):
-    """Two graphs. backward(params, x, y) returns the loss and its gradients, summed over the batch, and for each of norms
-    the mean and 1 / sqrt(variance + eps) of the batch. predict(params, statistics, x) uses their running statistics.
+def trace(model, loss, x, ys):
+    """Two graphs. backward(params, x, ys) returns loss(output of the model, ys) and its gradients, and for each of norms the
+    mean and 1 / sqrt(variance + eps) of the batch. predict(params, statistics, x) uses their running statistics.
     Also returns how many values each of norms averages."""
     names, params = zip(*((n, p.detach()) for n, p in model.named_parameters()))
     keep = norms(model)
@@ -60,13 +88,13 @@ def trace(model, x, y):
             return out
         return forward
 
-    def loss(ps, x, y):  # a mean over the batch would push the gradients into the subnormal range of f16
+    def total(ps, x, ys):
         seen.clear()
         out = functional_call(model, dict(zip(names, ps)), (x,))
-        return nn.functional.cross_entropy(out, y, reduction="sum"), [s for n in keep for s in seen[n]]
+        return loss(out, ys), [s for n in keep for s in seen[n]]
 
-    def backward(ps, x, y):
-        grads, (value, batch) = grad_and_value(loss, has_aux=True)(ps, x, y)
+    def backward(ps, x, ys):
+        grads, (value, batch) = grad_and_value(total, has_aux=True)(ps, x, ys)
         return [value, *grads, *batch]
 
     def predict(ps, stats, x):
@@ -77,4 +105,4 @@ def trace(model, x, y):
     model.train()
     for name, m in keep.items():
         m.forward = batch_only(name, m)
-    return record(backward, list(params), x, y), forward, counts
+    return record(backward, list(params), x, ys), forward, counts

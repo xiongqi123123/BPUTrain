@@ -20,13 +20,17 @@ def _library(target):
     f32 = np.ctypeslib.ndpointer(np.float32, flags="C")
     lib.bt_error.restype = ctypes.c_char_p
     lib.bt_open.restype = ctypes.c_void_p
-    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int]
+    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
-    lib.bt_step.argtypes = [ctypes.c_void_p, f32, np.ctypeslib.ndpointer(np.int64, flags="C"), ctypes.c_float,
-                            ctypes.POINTER(ctypes.c_float)]
-    lib.bt_predict.argtypes = [ctypes.c_void_p, f32, f32]
+    many, one = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_float)
+    lib.bt_step.argtypes = [ctypes.c_void_p, f32, many, one, one]
+    lib.bt_predict.argtypes = [ctypes.c_void_p, f32, many]
     lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
+
+
+def _pointers(arrays):
+    return (ctypes.c_void_p * len(arrays))(*(a.ctypes.data for a in arrays))
 
 
 class Session:
@@ -34,24 +38,27 @@ class Session:
 
     _h = None
 
-    def __init__(self, path, target, offsets, cores):
+    def __init__(self, path, target, offsets, cores, classes):
+        """classes: how many there are if the labels are class indices, otherwise 0."""
         self._lib = _library(target)
         files = [os.path.join(path, f + ".hbm").encode() for f in ("grad", "update", "predict", "hold")]
-        self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores)
+        self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores,
+                                    classes)
         if not self._h:
             raise RuntimeError(self._lib.bt_error().decode())
 
-    def step(self, x, y, lr):
-        """Returns the loss summed over the batch."""
+    def step(self, x, ys, lr):
+        """x and the labels ys: float32 arrays, lr: a list of the numbers that update.hbm takes. Returns the loss summed over
+        the batch."""
         loss = ctypes.c_float()
-        self._check(self._lib.bt_step(self._h, x, y, lr, loss))
+        self._check(self._lib.bt_step(self._h, x, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss))
         return loss.value
 
-    def predict(self, x, classes):
-        """x: exactly one batch."""
-        out = np.empty((len(x), classes), np.float32)
-        self._check(self._lib.bt_predict(self._h, x, out))
-        return out
+    def predict(self, x, shapes):
+        """x: exactly one batch. Returns arrays of these shapes."""
+        outs = [np.empty(s, np.float32) for s in shapes]
+        self._check(self._lib.bt_predict(self._h, x, _pointers(outs)))
+        return outs
 
     def read(self, name, shape):
         a = np.empty([shape[i] for i in (0, 2, 3, 1)] if len(shape) == 4 else shape, F16)

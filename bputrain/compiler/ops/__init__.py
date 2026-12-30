@@ -20,9 +20,9 @@ import pkgutil
 import torch
 from torch.fx.node import map_arg
 
-from .base import OPS, lift, nhwc, stored, value
+from .base import OPS, lift, nchw, nhwc, stored, value
 
-__all__ = ["lift", "lower", "nhwc", "stored"]
+__all__ = ["lift", "lower", "nchw", "nhwc", "stored"]
 
 for _file in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{_file.name}")
@@ -33,7 +33,8 @@ IGNORED = {"dtype", "layout", "device", "pin_memory", "memory_format"}  # all nu
 
 
 def lower(gm, values):
-    """Replay a make_fx graph on HBIR values, one per placeholder; returns its outputs as a list. 4-D: N,H,W,C."""
+    """Replay a make_fx graph on HBIR values, one per placeholder; returns its outputs as a list, constants as arrays. 4-D:
+    N,H,W,C."""
     g, values = copy.deepcopy(gm.graph), iter(values)
     for n in list(g.nodes):  # drop what changes nothing, also t(t(x))
         if str(n.target) in SAME:

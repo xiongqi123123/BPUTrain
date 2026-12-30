@@ -89,20 +89,22 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 ## API
 
-**`bt.compile(model, loss, optimizer, example, out, jobs=16)`**, on the x86 host
+**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1)`**, on the x86 host
 
 - `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
-- `loss`, `optimizer`: see [Support](#support).
-- `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all. `BatchNorm` normalizes the share of each core on its own, like multi-GPU training in PyTorch by default.
+- `loss`: `nn.CrossEntropyLoss()` or [one of your own](#custom-losses).
+- `optimizer`: see [Support](#support).
+- `example`: one batch of inputs and labels, used only for its shapes. The labels are a tensor or a list of tensors. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all. `BatchNorm` normalizes the share of each core on its own, like multi-GPU training in PyTorch by default.
 - `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
+- `loss_scale`: the BPU computes `loss_scale × loss` and divides again when it updates the weights and returns the loss, so the training is the same. f16 is inaccurate for gradients below 6e-5; a value like 1024 helps.
 
 **`bt.Trainer(path)`**, on the board
 
 | Method | What it does |
 | --- | --- |
-| `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` holds integer class labels; `lr` may change at every step |
-| `predict(x)` | Returns logits for any number of samples |
+| `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` is an array or a list of arrays, as in `example`; `lr` may change at every step |
+| `predict(x)` | Returns what the model returns in `eval()` mode, an array or a list of arrays, for any number of samples |
 | `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. The optimizer starts afresh after loading, e.g. momentum is 0 |
 | `state_dict()` | Returns the weights and the running statistics of `BatchNorm` as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
@@ -114,15 +116,33 @@ for x, y in bt.prefetch(batches):
     loss = t.step(x, y, lr=0.1)
 ```
 
+### Custom losses
+
+`loss` can be any function or module `loss(output, y)`. `output` is what the model returns in training mode, which may be several tensors, and `y` the labels as in `example`.
+
+```python
+def loss(output, y):                    # weighted regression
+    target, weight = y
+    return ((output - target) ** 2 * weight).sum()
+
+bt.compile(model, loss, bt.SGD(momentum=0.9), example=(x, [target, weight]), out="my_train")
+...
+t.step(x, [target, weight], lr=0.01)
+```
+
+- **Return a sum, not a mean**: each core computes the loss of its own samples, then they are added up. To divide by the number of samples or objects, divide the weights when you prepare the labels. A mean is reported before compilation starts.
+- Labels are f16 on the BPU, which holds integers exactly up to 2048. For one-hot labels from class indices, write `(y[..., None] == torch.arange(n)).float()`.
+- The first dimension of every label and output is the batch.
+
 ## Support
 
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
 | Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing | other normalizations, Transformers |
-| Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid` and others | |
+| Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
-| Loss | `CrossEntropyLoss`, 2–100 classes | |
+| Loss | `CrossEntropyLoss` (2–100 classes); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
 | Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam and RMSprop (with or without weight decay) | AdamW |
 | Parallelism | all cores of one BPU | |
 

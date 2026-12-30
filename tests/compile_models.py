@@ -14,6 +14,7 @@ import tempfile
 import numpy as np
 import torch
 from torch import nn
+from torch.utils._pytree import tree_leaves
 
 import bputrain as bt
 
@@ -134,6 +135,61 @@ class Shapes(nn.Module):  # what moves elements around, also in 5 dimensions
         return self.out(nn.functional.relu(a + 0.5 * b.sigmoid() * h[:, 1:2, 3, :]).mean(1))
 
 
+class Boxes(nn.Module):  # 16 boxes for a sample: center, size, whether there is an object, and which of 3 kinds
+    def __init__(self):
+        super().__init__()
+        self.net = mlp(100, 256, 16 * 8)
+
+    def forward(self, x):
+        return self.net(x).view(-1, 16, 8)
+
+    @staticmethod
+    def labels(x):  # box, kind and weight of the objects, 0 where there is none
+        a = (x @ torch.randn(100, 16 * 6)).view(*x.shape[:2], 16, 6) / 4
+        weight = (a[..., 5] > 0.5) / (a[..., 5] > 0.5).sum((1, 2), keepdim=True)
+        box = torch.cat([a[..., :2].sigmoid(), a[..., 2:4].sigmoid() + 0.2], -1)
+        return [box, (a[..., 4] * 2).round().clamp(-1, 1) + 1, weight]
+
+    @staticmethod
+    def loss(out, y):
+        box, kind, weight = y
+        center, size = out[..., :2].sigmoid(), 2 * out[..., 2:4].sigmoid()
+        low = torch.maximum(center - size / 2, box[..., :2] - box[..., 2:] / 2)
+        high = torch.minimum(center + size / 2, box[..., :2] + box[..., 2:] / 2)
+        w, h = (high - low).clamp(min=0).unbind(-1)
+        both = w * h
+        iou = both / (size[..., 0] * size[..., 1] + box[..., 2] * box[..., 3] - both + 1e-3)
+        bce = nn.functional.binary_cross_entropy_with_logits
+        there = bce(out[..., 4], iou.detach() * (weight > 0), reduction="sum") / (64 * 16)
+        kinds = bce(out[..., 5:], (kind[..., None] == torch.arange(3)).float(), reduction="none").sum(-1)
+        return ((1 - iou) * weight).sum() + there + 0.5 * (kinds * weight).sum()
+
+
+class Scales(nn.Module):  # maps of two sizes in training; in evaluation their numbers in one list, means, and part of a map
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = nn.Conv2d(3, 16, 3, 2, 1), nn.Conv2d(16, 32, 3, 2, 1)
+        self.small, self.large = nn.Conv2d(16, 4, 1), nn.Conv2d(32, 4, 1)
+
+    def forward(self, x):
+        a = nn.functional.silu(self.a(x))
+        maps = [self.small(a), self.large(nn.functional.silu(self.b(a)))]
+        if self.training:
+            return maps
+        rows = torch.cat([m.flatten(2).transpose(1, 2) for m in maps], 1)
+        return rows.sigmoid() * 2, rows.mean(1), maps[0][:, :, :6]  # the last one with 4 channels, 6 lines and 8 columns
+
+    @staticmethod
+    def labels(x):
+        return nn.functional.avg_pool2d(x.flatten(0, 1), 2)[:, [0, 1, 2, 0]].view(*x.shape[:2], 4, 8, 8)
+
+    @staticmethod
+    def loss(out, y):
+        small, large = out
+        mse = nn.MSELoss(reduction="sum")
+        return mse(small, y) / (64 * 64) + mse(large, y[..., ::2, ::2]) / (64 * 16)
+
+
 def late():  # late in training: sure of class 0, and check makes that the right answer, so all gradients are tiny
     m = mlp(784, 256, 10)
     m[-1].bias.data[0] = 7
@@ -166,20 +222,22 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "functions": (Functions, (100,), 64, 5, 0.9),
     "activations": (Activations, (100,), 64, 5, 0.9),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
+    "boxes": (Boxes, (100,), 64, None, 0.9),  # None: labels and loss of its own, the labels a list of 3
+    "scales": (Scales, (3, 16, 16), 64, None, 0.9),
     "tiny": (lambda: resnet((16,), 1), (3, 16, 16), 64, 10, 0.9),  # as many channels as samples per core: broke hbdk4 once
 }
 
 
-def step(model, x, y, cores):
+def step(model, loss, x, y, cores):
     """Loss and gradients of a batch; running statistics get the average of what the shares of the cores make them."""
     old, new, total = [b.clone() for b in model.buffers()], [], 0
-    for a, b in zip(x.chunk(cores), y.chunk(cores)):
+    for part in torch.arange(len(x)).chunk(cores):
         for buffer, v in zip(model.buffers(), old):
             buffer.copy_(v)
-        loss = nn.functional.cross_entropy(model(a), b, reduction="sum") / len(x)
-        loss.backward()
+        value = loss(model(x[part]), [v[part] for v in y] if isinstance(y, list) else y[part])
+        value.backward()
         new.append([b.clone() for b in model.buffers()])
-        total += loss.item()
+        total += value.item()
     for buffer, *v in zip(model.buffers(), *new):
         buffer.copy_(torch.stack(v).double().mean(0))
     return total
@@ -192,28 +250,41 @@ def check(name, out, jobs):
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
-    y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes)).argmax(-1)  # learnable labels
+    y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes or 1)).argmax(-1)  # learnable labels
     if name == "late":
         y[:] = 0
-    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=getattr(bt, kind)(**args), example=(x[0], y[0]),
-               out=d, jobs=jobs)
+    loss, more, total = nn.CrossEntropyLoss(), {}, lambda out, y: nn.functional.cross_entropy(out, y, reduction="sum") / batch
+    if classes is None:
+        y, loss, more, total = model.labels(x), model.loss, dict(loss_scale=64), model.loss
+    pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
+    bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(**args), example=(x[0], pick(0)), out=d, jobs=jobs, **more)
 
-    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, wd=args.get("weight_decay", 0.0),
-               logits=model.eval()(x[0]).detach().numpy())
+    ref = dict(x=x.numpy().astype(np.float16), lr=lr, wd=args.get("weight_decay", 0.0))
+    ref |= {f"y{i}": v.numpy() for i, v in enumerate(y if isinstance(y, list) else [y])}
+    ref |= {f"out{i}": v.detach().numpy() for i, v in enumerate(tree_leaves(model.eval()(x[0])))}
     model.train()
     with open(os.path.join(d, "meta.json")) as f:
         cores = json.load(f)["cores"]
     losses, opt = [], getattr(torch.optim, kind)(model.parameters(), lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
-        losses.append(step(model, x[i % 8], y[i % 8], cores))
+        losses.append(step(model, total, x[i % 8], pick(i % 8), cores))
         if i == 0:
-            ref |= {f"g{j}": p.grad.numpy() * batch for j, p in enumerate(model.parameters())}
+            ref |= {f"g{j}": p.grad.numpy().copy() for j, p in enumerate(model.parameters())}
             ref |= {k: b.numpy().copy() for k, b in model.named_buffers()}
         opt.step()
     ref |= {f"w{j}": p.detach().numpy() for j, p in enumerate(model.parameters())}
     np.savez_compressed(os.path.join(d, "ref.npz"), losses=losses, **ref)
     print(f"OK {name}: torch loss {losses[0]:.4f} -> {losses[-1]:.4f}")
+
+
+class Idle(nn.Linear):  # does not use its bias
+    def forward(self, x):
+        return x @ self.weight.t()
+
+
+def mean_of_some(out, y):  # looks like a sum for labels of 0
+    return ((out - y) ** 2 * (y > 0)).sum() / (y > 0).sum().clamp(min=1)
 
 
 class Power(nn.Linear):
@@ -231,14 +302,16 @@ def reject():
     x, y = torch.rand(8, 16), torch.randint(0, 4, (8,))
     frozen = mlp(16, 16, 4)
     frozen[0].weight.requires_grad_(False)
-    ce = nn.CrossEntropyLoss()
+    ce, numbers = nn.CrossEntropyLoss(), torch.rand(8, 4)
+    own = nn.BCEWithLogitsLoss(reduction="sum")
+    own.weight = nn.Parameter(torch.ones(4))
     try:
         bt.SGD(nesterov=True)
     except ValueError as e:
         print(f"OK rejected: {e}")
     else:
         raise AssertionError("nesterov without momentum was accepted")
-    for want, model, loss, x in (
+    for want, model, loss, x, *other in (
         ("prelu", nn.Sequential(nn.Linear(16, 16), nn.PReLU(), nn.Linear(16, 4)), ce, x),
         ("2 or 4 dimensions", nn.Sequential(nn.Unflatten(1, (2, 2, 2, 2)), nn.BatchNorm3d(2), nn.Flatten(),
                                             nn.Linear(16, 4)), ce, x),
@@ -251,14 +324,21 @@ def reject():
         ("elu.default with (1000000.0", nn.Sequential(nn.Linear(16, 4), nn.ELU(1e6)), ce, x),
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
+        ("does not depend on: ['bias']", Idle(16, 4), ce, x),
         ("0.weight", frozen, ce, x),
         ("native::MaxPool", nn.Sequential(nn.MaxPool2d(2, 1, dilation=2), nn.Flatten(), nn.Linear(4, 4)), ce,  # on the CPU
          x.reshape(8, 1, 4, 4)),
-        ("MSELoss", mlp(16, 16, 4), nn.MSELoss(), x),
+        ("sum over the samples", mlp(16, 16, 4), nn.MSELoss(), x, numbers),
+        ("sum over the samples", mlp(16, 16, 4), mean_of_some, x, numbers * 0),
+        ("one number", mlp(16, 16, 4), nn.MSELoss(reduction="none"), x, numbers),
+        ("parameters of its own", mlp(16, 16, 4), own, x, numbers),
+        ("dimension of each being the batch", nn.Sequential(mlp(16, 16, 4), nn.Flatten(0)), nn.MSELoss(reduction="sum"), x,
+         numbers),
+        ("a plain nn.CrossEntropyLoss", mlp(16, 16, 4), nn.CrossEntropyLoss(label_smoothing=0.1), x),
     ):
         try:
-            bt.compile(model, loss=loss, optimizer=bt.SGD(), example=(x, y), out="/tmp/reject")
-        except RuntimeError as e:  # NotImplementedError is one
+            bt.compile(model, loss=loss, optimizer=bt.SGD(), example=(x, *(other or [y])), out="/tmp/reject")
+        except (RuntimeError, ValueError) as e:  # NotImplementedError is a RuntimeError
             assert want in str(e), e
             print(f"OK rejected: {e}")
         else:

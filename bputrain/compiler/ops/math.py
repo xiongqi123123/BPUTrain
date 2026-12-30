@@ -40,9 +40,24 @@ def _divide(a, b):
     return hbir.mul(a, 1 / b) if isinstance(b, np.ndarray) else hbir.div(a, b)
 
 
+def f32(v, wide=True):
+    """v in f32, or in f16 if not wide."""
+    if isinstance(v, np.ndarray):
+        return v.astype(np.float32 if wide else np.float16)
+    t = ir.F32Type.get() if wide else ir.F16Type.get()
+    return v if v.type.element_type == t else hbir.cast_type(v, output_type=t)
+
+
+def _alike(n, *values):
+    """sum_all returns f32. A number computed from its results is f32 as well, a tensor f16."""
+    if all(isinstance(v, np.ndarray) or v.type.element_type != ir.F32Type.get() for v in values):
+        return values
+    return [f32(v, n.meta["val"].numel() == 1) for v in values]
+
+
 def _elementwise(f, names, get=_number):
     for name in names:
-        op(f"aten.{name}", node=True)(lambda n, *_: f(*(get(n, a) for a in n.args)))
+        op(f"aten.{name}", node=True)(lambda n, *_: f(*_alike(n, *(get(n, a) for a in n.args))))
 
 
 for _name, _f in dict(add=hbir.add, sub=hbir.sub, div=_divide, eq=hbir.equal, ne=hbir.not_equal, gt=hbir.greater,
@@ -65,7 +80,7 @@ def multiply(n, *_):
     for x, y in (n.args, n.args[::-1]):  # hbdk4 would turn x * sigmoid(x) into a swish on the CPU
         if isinstance(y, torch.fx.Node) and str(y.target) == "aten.sigmoid.default" and y.args[0] is x:
             return lut(torch.nn.functional.silu, value(x))
-    return hbir.mul(*(_number(n, a) for a in n.args))
+    return hbir.mul(*_alike(n, *(_number(n, a) for a in n.args)))
 
 
 @op("aten.rsub.Scalar")
@@ -143,8 +158,7 @@ def to(n, x):  # a condition to numbers
 
 @op("aten.sum.default")
 def sum_all(x):  # over the batch in f32: f16 has steps of 1 above 1024
-    rows = hbir.cast_type(hbir.reduce_sum(x, [-1]), output_type=ir.F32Type.get())
-    total = hbir.reduce_sum(rows, list(range(len(x.type.shape) - 1)))
+    total = hbir.reduce_sum(f32(hbir.reduce_sum(x, [-1])), list(range(len(x.type.shape) - 1)))
     return total if len(x.type.shape) == 3 else hbir.reshape(total, [1, 1, 1])
 
 

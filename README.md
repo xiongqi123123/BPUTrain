@@ -89,20 +89,22 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 ## 接口
 
-**`bt.compile(model, loss, optimizer, example, out, jobs=16)`**，在 x86 主机上
+**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1)`**，在 x86 主机上
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
-- `loss`、`optimizer`：见[支持范围](#支持范围)。
-- `example`：一个 batch 的输入和类别标签，只用来确定形状。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
+- `loss`：`nn.CrossEntropyLoss()`，或者[自己写的损失](#自定义损失)。
+- `optimizer`：见[支持范围](#支持范围)。
+- `example`：一个 batch 的输入和标签，只用来确定形状。标签是一个张量或一组张量。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
 - `out`：训练包的输出目录。
 - `jobs`：编译线程数。
+- `loss_scale`：BPU 上算的是 `loss_scale × loss`，返回 loss 和更新权重时再除掉，训练结果不变。梯度小于 6e-5 时 f16 存不准，可以设成 1024 之类的数。
 
 **`bt.Trainer(path)`**，在板子上
 
 | 方法 | 作用 |
 | --- | --- |
-| `step(x, y, lr)` | 训练一步，返回更新前的 loss。`y` 是整数类别标签，`lr` 每步都可以改 |
-| `predict(x)` | 返回 logits，样本数不限 |
+| `step(x, y, lr)` | 训练一步，返回更新前的 loss。`y` 和 `example` 里的一样，是一个数组或一组数组，`lr` 每步都可以改 |
+| `predict(x)` | 返回模型在 `eval()` 模式下的输出，一个数组或一组数组，样本数不限 |
 | `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后优化器从头开始，如动量归零 |
 | `state_dict()` | 以 numpy 数组返回权重和 `BatchNorm` 的滑动统计量 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
@@ -114,15 +116,33 @@ for x, y in bt.prefetch(batches):
     loss = t.step(x, y, lr=0.1)
 ```
 
+### 自定义损失
+
+`loss` 可以是任意函数或模块 `loss(output, y)`：`output` 是模型在训练模式下的返回值，可以是一组张量；`y` 是 `example` 里的标签。
+
+```python
+def loss(output, y):                    # 带权重的回归
+    target, weight = y
+    return ((output - target) ** 2 * weight).sum()
+
+bt.compile(model, loss, bt.SGD(momentum=0.9), example=(x, [target, weight]), out="my_train")
+...
+t.step(x, [target, weight], lr=0.01)
+```
+
+- **返回总和，不能是平均**：每个核只算自己那份样本，再相加。要除以样本数或正样本数，就在准备标签时先除进权重里。写成平均会在编译前报错。
+- 标签在 BPU 上是 f16，整数到 2048 为止是准确的。类别编号转成 one-hot：`(y[..., None] == torch.arange(n)).float()`。
+- 每个标签和输出的第一维都是 batch。
+
 ## 支持范围
 
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
 | 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Flatten`、拼接、切分和切片 | 其他归一化、Transformer |
-| 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid` 等 | |
+| 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
-| 损失 | `CrossEntropyLoss`，2–100 类 | |
+| 损失 | `CrossEntropyLoss`（2–100 类）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
 | 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam 和 RMSprop（可带权重衰减） | AdamW |
 | 并行 | 一块 BPU 的所有核 | |
 

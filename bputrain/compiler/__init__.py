@@ -11,17 +11,17 @@ import os
 
 import numpy as np
 from hbdk4.compiler.ops import hbir
-from torch import nn
 
 from ..targets import FORMAT, TARGETS
 from .build import build
-from .ops import lift, lower, nhwc, stored
+from .ops import lift, lower, nchw, nhwc, stored
 from .ops.base import const
+from .ops.math import f32
 from .ops.norm import variance
 from .optim import Optimizer, apply, carry
-from .trace import norms, trace
+from .trace import cross_entropy, norms, trace
 
-__all__ = ["Optimizer", "write_package"]
+__all__ = ["Optimizer", "cross_entropy", "write_package"]
 
 TARGET = "rdk-s600"  # the only board so far; the second one makes it an argument of bt.compile
 ALIGN, WIDTH = 128, 2048  # f16 numbers: parameters start at multiples of ALIGN; the update sees rows of WIDTH
@@ -41,16 +41,18 @@ def layout(shapes, cores):
     return offsets, piece
 
 
-def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
-    """Compile training steps and prediction for model on batches shaped like x, y into directory out."""
+def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra):
+    """Compile training steps and prediction for model on batches shaped like x and the labels ys into directory out.
+    loss(output, ys) is a sum over the batch, scale * loss what the user wants to minimize; outs: shapes that the model
+    returns in evaluation; extra: only for meta.json."""
     target, batch = TARGETS[TARGET], list(x.shape)
     cores = math.gcd(len(x), target.cores)
-    x, y = x[:len(x) // cores], nn.functional.one_hot(y[:len(y) // cores].long(), classes).float()
+    labels = [list(y.shape) for y in ys]
+    x, *ys = (v[:batch[0] // cores] for v in (x, *ys))
     params, keep = {n: p.detach() for n, p in model.named_parameters()}, norms(model)
     stats = {f"{n}.{k}": model.get_buffer(f"{n}.{k}").clone() for n in keep for k in ("running_mean", "running_var")}
     counters = {f"{n}.num_batches_tracked": int(m.num_batches_tracked) for n, m in keep.items()}
-    bwd, fwd, counts = trace(model, x, y)
-    scale = 1 / batch[0] if reduction == "mean" else 1.0
+    bwd, fwd, counts = trace(model, loss, x, ys)
     offsets, piece = layout([p.shape for p in params.values()], cores)
     more, small = layout([s.shape for s in stats.values()], cores)
     weights = {f"p{i}": stored(p.shape) for i, p in enumerate(params.values())}
@@ -60,12 +62,14 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
         kinds |= {"b": small, "e": small}
     momentum = next((m.momentum for m in keep.values()), None)
 
-    def grad(x, y, *p):
-        loss, *rest = lower(bwd, [*p, nhwc(x), y])
+    def grad(x, *rest):
+        loss, *rest = lower(bwd, [*rest[len(ys):], *map(nhwc, (x, *rest[:len(ys)]))])
+        if idle := [n for n, g in zip(params, rest) if isinstance(g, np.ndarray)]:
+            raise NotImplementedError(f"parameters that the loss does not depend on: {idle}")
         batch = rest[len(params):]
         for i, name in enumerate(keep):  # mean, 1 / sqrt(variance + eps)
             batch[2 * i + 1] = variance(batch[2 * i + 1], keep[name].eps, counts[name])
-        return loss, *rest[:len(params)], *batch
+        return f32(loss), *rest[:len(params)], *batch
 
     def update(lr, *state):
         def total():
@@ -83,7 +87,7 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
         return *new, hbir.abs(lr)
 
     def predict(x, *state):
-        return tuple(lower(fwd, [*state, nhwc(x)]))
+        return tuple(map(nchw, lower(fwd, [*state, nhwc(x)])))
 
     def hold(*arrays):
         return (hbir.concat([hbir.slice(a, begin=[0, 0, 0], end=[1, 1, ALIGN], step=[1, 1, 1]) for a in arrays], 1),)
@@ -93,11 +97,11 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
     sums = {"g": piece, "t": small} if stats else {"g": piece}
     whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each}}
     for graph, inputs, outputs in (
-        (grad, {**data, "y": lift(y.shape), **weights},
+        (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
         (update, {"lr": [1, 1, 1], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds},
          [k + "_n" for k in kinds] + ["done"]),
-        (predict, {**data, **weights, **running}, ["out"]),
+        (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
     ):
         build(graph, inputs, outputs, os.path.join(out, graph.__name__ + ".hbm"), target, jobs)
@@ -111,6 +115,6 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
     np.savez(os.path.join(out, "init.npz"), **init)
     meta = dict(format=FORMAT, target=TARGET, cores=cores, params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,
-                slots=list(optimizer.slots), betas=optimizer.betas, x=batch, classes=classes, loss_scale=scale)
+                slots=list(optimizer.slots), betas=optimizer.betas, x=batch, y=labels, outs=outs, scale=scale, **extra)
     with open(os.path.join(out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)

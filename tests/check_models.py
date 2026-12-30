@@ -36,15 +36,17 @@ def raises(f, *a, **k):
 
 def check(d):
     t, ref = bt.Trainer(d), np.load(os.path.join(d, "ref.npz"))
-    x, y, lr = ref["x"], ref["y"], float(ref["lr"])
+    x, lr = ref["x"], float(ref["lr"])
+    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"]))]
+    y = lambda i, cut=None: ys[0][i][:cut] if t.meta["single"]["y"] else [v[i][:cut] for v in ys]
+    predict = lambda t, x: [t.predict(x)] if t.meta["single"]["outs"] else t.predict(x)
     names = [p[0] for p in t.meta["params"]]
     weights = lambda: [t.state_dict()[n] for n in names]
     w0 = weights()
-    out = t.predict(x[0])
-    logit = np.linalg.norm(out - ref["logits"]) / np.linalg.norm(ref["logits"])
-    losses, stats, wd = [], [n for n, _ in t.meta["stats"]], float(ref["wd"]) * len(y[0])
+    outs = max(norm(v - ref[f"out{i}"]) / norm(ref[f"out{i}"]) for i, v in enumerate(predict(t, x[0])))
+    losses, stats, wd = [], [n for n, _ in t.meta["stats"]], float(ref["wd"]) / t.meta["scale"]
     for i in range(len(ref["losses"])):
-        losses.append(t.step(x[i % len(x)], y[i % len(x)], lr=lr))
+        losses.append(t.step(x[i % len(x)], y(i % len(x)), lr=lr))
         if i == 0:  # slots started at 0: v is now the gradient, m a part of it, s its size; without slots use the update
             slot = next(iter(t.meta["slots"]), None)
             g = []
@@ -63,7 +65,7 @@ def check(d):
     still = all(norm(w1[j] - w0[j]) < 0.01 * norm(w0[j]) for j in range(len(names)) if idle[j])
     g, move, size = ([v for v, i in zip(a, idle) if not i] for a in (g, move, size))
     names = [n for n, i in zip(names, idle) if not i]
-    print(f"{os.path.basename(d.rstrip('/'))}: predict rel err {logit:.4f} | loss {losses[0]:.4f} -> {losses[-1]:.4f}, "
+    print(f"{os.path.basename(d.rstrip('/'))}: predict rel err {outs:.4f} | loss {losses[0]:.4f} -> {losses[-1]:.4f}, "
           f"torch {ref['losses'][0]:.4f} -> {ref['losses'][-1]:.4f}, max diff {err.max():.4f}")
     for n, a, b, c in zip(names, g, move, size):
         print(f"    {n:12s} gradient cos {a:.4f} | movement after {len(losses)} steps cos {b:.4f}, size {c:.4f}")
@@ -78,10 +80,10 @@ def check(d):
         u.load(f)
         n = len(x[0]) + 3  # not a multiple of the batch
         z = np.concatenate([x[0], x[1]])[:n]
-        same = np.array_equal(u.predict(z), t.predict(z)) and len(u.predict(z)) == n
-    bad = y[0].copy()
-    bad[0] = t.meta["classes"]
-    strict = raises(t.step, x[0], bad, lr=lr) and raises(t.step, x[0][:-1], y[0][:-1], lr=lr)
+        same = all(np.array_equal(a, b) and len(a) == n for a, b in zip(predict(u, z), predict(t, z)))
+    bad = np.full(ys[0][0].shape, t.meta["classes"] or 5000)
+    strict = raises(t.step, x[0], bad if t.meta["single"]["y"] else [bad, *y(0)[1:]], lr=lr)
+    strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
     ok = ok and same and strict and still and max(off, default=0) < 0.003

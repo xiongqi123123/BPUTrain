@@ -70,11 +70,11 @@ constexpr uint32_t kMark = 0xffffffff;  // starts with a NaN in f16 and f32
 struct Trainer {
   Model grad, update, predict, hold;
   const std::vector<int64_t> offsets;  // where each tensor starts in the state, counted in f16
-  const int cores;
-  // x, y, lr, and one of loss, done, out, held for each model; g0, g1, ..., t0, t1, ... what each core computes;
+  const int cores, classes;  // classes: 0 if the labels are not class indices
+  // x, y0, y1, ..., lr, and loss, done, held or out0, out1, ... of each model; g0, g1, ..., t0, t1, ... of each core;
   // p0, p1, r0, r1, ... the two buffers of the state
   std::map<std::string, hbUCPSysMem> mem;
-  std::map<std::string, int64_t> stride;  // of x, y, lr, loss, done, out, held: bytes from the part of one core to the next
+  std::map<std::string, int64_t> stride;  // of the first line above: bytes from the part of one core to the next
   int cur = 0;
   Model *running = nullptr;  // submitted, but not yet waited for
 
@@ -92,15 +92,17 @@ struct Trainer {
   }
 
   Trainer(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-          std::vector<int64_t> offsets, int cores)
-      : offsets(std::move(offsets)), cores(cores) {
+          std::vector<int64_t> offsets, int cores, int classes)
+      : offsets(std::move(offsets)), cores(cores), classes(classes) {
     try {
       grad.load(grad_hbm);
       update.load(update_hbm);
       predict.load(predict_hbm);
       hold.load(hold_hbm);
-      for (auto n : {"x", "y", "loss"}) alloc_data(grad, n);
-      alloc_data(predict, "out");
+      for (auto &n : grad.in)
+        if (n[0] == 'x' || n[0] == 'y') alloc_data(grad, n);
+      alloc_data(grad, "loss");
+      for (auto &n : predict.out) alloc_data(predict, n);
       alloc_data(hold, "held");
       alloc_data(update, "done");
       alloc_data(update, "lr");
@@ -228,9 +230,10 @@ struct Trainer {
     check(hbUCPMemFlush(&mem.at(name), HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   }
 
-  void write_x(const float *x) {
-    int64_t n = grad.size("x") / 2;
-    write("x", [&](__fp16 *d, int c) { for (int64_t i = 0; i < n; i++) d[i] = x[c * n + i]; });
+  // the numbers of all cores in a row, or those of lr, the same for all
+  void write(const Model &m, const std::string &name, const float *v) {
+    const int64_t n = m.size(name) / 2, next = stride.at(name) ? n : 0;
+    write(name, [&](__fp16 *d, int c) { for (int64_t i = 0; i < n; i++) d[i] = v[c * next + i]; });
   }
 
   // use(first byte of a core's part, core)
@@ -259,43 +262,46 @@ extern "C" {
 const char *bt_error() { return g_error.c_str(); }
 
 Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-                 const int64_t *offsets, int tensors, int cores) {
+                 const int64_t *offsets, int tensors, int cores, int classes) {
   Trainer *t = nullptr;
-  guard([&] { t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores); });
+  guard([&] {
+    t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores, classes);
+  });
   return t;
 }
 
 void bt_close(Trainer *t) { delete t; }
 
-// One training step on x (batch, features...) and class indices y (batch); *loss is the batch sum. The update still runs
-// when this returns, so the BPU works while the caller prepares the next batch; if it fails, the next call says so.
-int bt_step(Trainer *t, const float *x, const int64_t *y, float lr, float *loss) {
+// One training step on x (batch, features...) and the labels y[0], y[1], ... (batch, ...); lr: as many numbers as update.hbm
+// takes; *loss is the batch sum. The update still runs when this returns, so the BPU works while the caller prepares the
+// next batch; if it fails, the next call says so.
+int bt_step(Trainer *t, const float *x, const float *const *y, const float *lr, float *loss) {
   return guard([&] {
-    const auto &s = t->grad.prop.at("y").validShape;
-    const int64_t share = s.dimensionSize[1], classes = s.dimensionSize[2];
-    for (int64_t i = 0; i < share * t->cores; i++)
-      if (y[i] < 0 || y[i] >= classes) throw std::runtime_error("label " + std::to_string(y[i]) + " is out of range");
-    t->write_x(x);
-    t->write("y", [&](__fp16 *d, int c) {
-      std::memset(d, 0, share * classes * 2);
-      for (int64_t i = 0; i < share; i++) d[i * classes + y[c * share + i]] = 1;
-    });
+    for (int64_t i = 0; t->classes && i < t->grad.size("y0") / 2 * t->cores; i++)
+      if (!(y[0][i] >= 0 && y[0][i] < t->classes))
+        throw std::runtime_error("label " + std::to_string(int64_t(y[0][i])) + " is out of range");
+    for (auto &n : t->grad.in)
+      if (n[0] == 'x' || n[0] == 'y') t->write(t->grad, n, n[0] == 'x' ? x : y[std::stoi(n.substr(1))]);
     t->run(t->grad);
-    t->write("lr", [&](__fp16 *d, int) { *d = lr; });
+    t->write(t->update, "lr", lr);
     t->submit(t->update);
     *loss = 0;
     t->read("loss", [&](const void *l, int) { *loss += *static_cast<const float *>(l); });
   });
 }
 
-int bt_predict(Trainer *t, const float *x, float *out) {
+// out[0], out[1], ...: arrays (batch, ...) for what the model returns
+int bt_predict(Trainer *t, const float *x, float *const *out) {
   return guard([&] {
-    t->write_x(x);
+    t->write(t->predict, "x", x);
     t->run(t->predict);
-    const int64_t n = t->predict.size("out") / 2;
-    t->read("out", [&](const void *o, int c) {
-      for (int64_t i = 0; i < n; i++) out[c * n + i] = static_cast<const __fp16 *>(o)[i];
-    });
+    for (auto &name : t->predict.out) {
+      const int64_t n = t->predict.size(name) / 2;
+      float *to = out[std::stoi(name.substr(3))];
+      t->read(name, [&](const void *o, int c) {
+        for (int64_t i = 0; i < n; i++) to[c * n + i] = static_cast<const __fp16 *>(o)[i];
+      });
+    }
   });
 }
 
