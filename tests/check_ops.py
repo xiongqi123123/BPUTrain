@@ -118,6 +118,11 @@ CASES = {
     "stack": lambda x, y, u, v: torch.stack([u, v * 2], 1) ** 2,
     "upsample": lambda x, y, u, v: F.interpolate(x, scale_factor=2, mode="nearest") ** 2,
     "upsample rows": lambda x, y, u, v: nn.Upsample(scale_factor=(3, 1))(x) ** 2,
+    "upsample bilinear": lambda x, y, u, v: F.interpolate(x, scale_factor=2, mode="bilinear") ** 2 + F.interpolate(
+        y[..., :4, :2], (16, 16), mode="bilinear"),
+    "upsample bilinear 3x1": lambda x, y, u, v: nn.Upsample(scale_factor=(3, 1), mode="bilinear")(x) ** 2 + F.interpolate(
+        y[..., :1, :], scale_factor=(24, 1), mode="bilinear"),
+    "upsample 1-D": lambda x, y, u, v: F.interpolate(u, scale_factor=4, mode="linear") * F.interpolate(v, 20),
     "flatten": lambda x, y, u, v: x.flatten(2).transpose(1, 2).reshape(4, 128, 3) ** 2,
     "5-D": lambda x, y, u, v: x.view(4, 2, 3, 8, 8).permute(0, 1, 3, 4, 2).reshape(4, 128, 3) ** 2,
     "broadcast": lambda x, y, u, v: x * u[0, 0, :1] + y * u[0, :8, :1] + u[:, :6, :1, None] * x,
@@ -139,6 +144,18 @@ CASES = {
     "pad channels": lambda x, y, u, v: F.pad(x, (0, 0, 0, 0, 2, 1)) ** 2 + F.pad(y, (0, 0, 0, 0, -1, 4, 0, 0)) * 2,
     "pad 3-D": lambda x, y, u, v: F.pad(u, (2, -1), value=-1.0) ** 2 + F.pad(v, (1, 0, -3, 3)) * F.pad(
         u, (0, 1, 3, -3, 1, -1)),
+    "pad reflect": lambda x, y, u, v: F.pad(x, (1, 2, 3, 0), "reflect") ** 2 + F.pad(y, (3, 0, 1, 2), "circular"),
+    "pad replicate": lambda x, y, u, v: F.pad(x, (1, 2, 3, 0), "replicate") ** 2 + F.pad(y, (0, 3, 2, 1), "replicate"),
+    "pad 1-D": lambda x, y, u, v: F.pad(u, (2, 1), "reflect") * F.pad(v, (1, 2), "circular") + F.pad(u, (3, 0), "replicate"),
+    "adaptive pool": lambda x, y, u, v: F.adaptive_avg_pool2d(x, (4, None)) * F.adaptive_max_pool2d(y, (4, 8)) + (
+        F.adaptive_max_pool2d(x, 1) * F.adaptive_avg_pool2d(y, (1, 1))),
+    "adaptive pool 1-D": lambda x, y, u, v: F.adaptive_avg_pool1d(x[:, 0], 2) * F.adaptive_max_pool1d(y[:, 0], output_size=2),
+    "prelu": lambda x, y, u, v: F.prelu(x, u[0, 0, :1]) * y + F.prelu(y, weight=u[0, :6, 1]),
+    "prelu 3-D": lambda x, y, u, v: F.prelu(u, v[0, :, 1]) + F.prelu(v[:, :, 0], u[0, :, 1])[..., None],
+    "glu": lambda x, y, u, v: F.glu(x, 1) * F.glu(y, 1) + F.glu(x, 1),
+    "batch_norm 3-D": lambda x, y, u, v: F.batch_norm(u, None, None, v[0, :, 0], v[1, :, 1], True) + F.instance_norm(v) * u,
+    "convolution 1-D": lambda x, y, u, v: F.conv1d(u, v[:, :12].tanh(), v[0, :4, 0], 2, 2, groups=2)[..., :3] + F.conv1d(
+        v, weight=u[:, :, 1:4].tanh(), dilation=2, padding="same")[..., 1:4],
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),

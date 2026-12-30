@@ -140,9 +140,9 @@ t.step(x, [target, weight], lr=0.01)
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d` and `AvgPool2d` (without `ceil_mode`), global average pooling, `ZeroPad2d`, nearest `Upsample` (whole factors), `Embedding`, `Dropout`, `Dropout1d/2d`, `Flatten`, concatenation, splitting and slicing | |
+| Layers | `Linear`, `Conv1d/2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool` and `AvgPool` (1-D and 2-D, without `ceil_mode`), `AdaptiveAvgPool` and `AdaptiveMaxPool` (1-D and 2-D, input size a multiple of the output size), `ZeroPad`, `ReflectionPad`, `ReplicationPad` and `CircularPad` (1-D and 2-D), nearest, linear and bilinear `Upsample` (whole factors, `align_corners=False`), `Embedding`, `Dropout`, `Dropout1d/2d`, `Flatten`, concatenation, splitting and slicing | |
 | Attention | `MultiheadAttention`, `TransformerEncoderLayer` and `TransformerDecoderLayer`, `scaled_dot_product_attention`, or your own from `softmax` and matrix products | |
-| Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
+| Activations | `ReLU`, `LeakyReLU`, `PReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus`, `GLU` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
 | Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay) | |

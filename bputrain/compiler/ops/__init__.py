@@ -27,7 +27,7 @@ __all__ = ["lift", "lower", "nchw", "nhwc", "stored"]
 for _file in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{_file.name}")
 
-T, *SAME = (f"aten.{n}.default" for n in ("t", "detach", "lift_fresh_copy", "clone"))
+T, *SAME = (f"aten.{n}.default" for n in ("t", "detach", "lift_fresh_copy", "clone", "alias"))
 FILLED = {"aten.ones_like.default": torch.ones, "aten.zeros_like.default": torch.zeros, "aten.empty_like.default": torch.zeros}
 # what x may go into if it holds integers
 WITH_INTEGERS = {"embedding", "embedding_dense_backward", "view", "_unsafe_view", "reshape", "squeeze", "unsqueeze", "expand",

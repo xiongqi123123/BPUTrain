@@ -64,6 +64,21 @@ def pools():
         nn.Flatten(), nn.Linear(128, 10))
 
 
+def maps():  # what layers.py says in other words
+    return nn.Sequential(
+        nn.Conv2d(3, 16, 3, padding=1, padding_mode="reflect"), nn.PReLU(16), nn.MaxPool2d(2),
+        nn.Upsample(scale_factor=2, mode="bilinear"), nn.Conv2d(16, 32, 3, 2, 1, padding_mode="replicate"), nn.GLU(1),
+        nn.Upsample(scale_factor=(1, 3), mode="bilinear"), nn.AdaptiveAvgPool2d((4, 6)), nn.AdaptiveMaxPool2d(2),
+        nn.Flatten(), nn.Linear(64, 10))
+
+
+def signal():  # the same for one dimension
+    return nn.Sequential(
+        nn.Conv1d(4, 16, 5, padding="same", padding_mode="circular"), nn.BatchNorm1d(16), nn.PReLU(), nn.AvgPool1d(2),
+        nn.Conv1d(16, 32, 4, 2, 1, groups=2), nn.InstanceNorm1d(32, affine=True), nn.GLU(1), nn.MaxPool1d(3, 1, 1),
+        nn.Upsample(scale_factor=2, mode="linear"), nn.AdaptiveAvgPool1d(4), nn.Flatten(), nn.Linear(64, 5))
+
+
 class Kernels(nn.Module):  # other kernel sizes and paddings, no bias, a skip connection between images, a 4-D constant
     def __init__(self):
         super().__init__()
@@ -254,6 +269,8 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
     "windows": (windows, (3, 32, 32), 32, 10, 0.9),
     "pools": (pools, (3, 16, 16), 32, 10, 0.9),
+    "maps": (maps, (3, 16, 16), 32, 10, 0.9),
+    "signal": (signal, (4, 64), 64, 5, 0.9),
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
     "large": (lambda: cnn((1, 8, 16), 136, 10), (1, 136, 136), 8, 10, ("SGD", dict(momentum=0.9, lr=0.003))),  # > 128 * 128 pixels
     "norm": (norm, (784,), 128, 10, 0.9),
@@ -395,10 +412,16 @@ def reject():
     else:
         raise AssertionError("nesterov without momentum was accepted")
     for want, model, loss, x, *other in (
-        ("prelu", nn.Sequential(nn.Linear(16, 16), nn.PReLU(), nn.Linear(16, 4)), ce, x),
         ("2 or 4 dimensions", nn.Sequential(nn.Unflatten(1, (2, 2, 2, 2)), nn.BatchNorm3d(2), nn.Flatten(),
                                             nn.Linear(16, 4)), ce, x),
-        ("convolution", nn.Sequential(nn.Conv1d(2, 4, 3), nn.Flatten(), nn.Linear(24, 4)), ce, x.reshape(8, 2, 8)),
+        ("convolution", nn.Sequential(nn.Unflatten(1, (1, 2, 2, 4)), nn.Conv3d(1, 1, 1), nn.Flatten(), nn.Linear(16, 4)), ce,
+         x),
+        ("from [4, 4] to [3, 3]", nn.Sequential(nn.AdaptiveAvgPool2d(3), nn.Flatten(), nn.Linear(9, 4)), ce,
+         x.reshape(8, 1, 4, 4)),
+        ("align_corners=True", nn.Sequential(nn.UpsamplingBilinear2d(scale_factor=2), nn.Flatten(), nn.Linear(64, 4)), ce,
+         x.reshape(8, 1, 4, 4)),
+        ("scale factors [2.05", nn.Sequential(nn.Upsample(scale_factor=2.05, mode="bilinear"), nn.Flatten(),
+                                              nn.Linear(64, 4)), ce, x.reshape(8, 1, 4, 4)),  # 4 to 8, sampled at 1 / 2.05
         ("transposed", nn.Sequential(nn.ConvTranspose2d(1, 1, 1), nn.Flatten(), nn.Linear(16, 4)), ce,
          x.reshape(8, 1, 4, 4)),
         ("ceil_mode", nn.Sequential(nn.MaxPool2d(3, 1, ceil_mode=True), nn.Flatten(), nn.Linear(4, 4)), ce,
