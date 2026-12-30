@@ -4,6 +4,7 @@ trace.py records forward + backward of the model, ops/ translates the record for
 and build.py compiles both. The arguments have been checked by api.py.
 """
 
+import dataclasses
 import functools
 import json
 import math
@@ -66,11 +67,11 @@ def together(shapes):
     return seen, split, join
 
 
-def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra):
+def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=None, **extra):
     """Compile training steps and prediction for model on batches like x, which holds floats or the ids of an nn.Embedding,
     and the labels ys into directory out.
     loss(output, ys) is a sum over the batch, scale * loss what the user wants to minimize; outs: shapes that the model
-    returns in evaluation; extra: only for meta.json."""
+    returns in evaluation; groups: weight_decay and lr_scale by name of the parameter; extra: only for meta.json."""
     target, batch = TARGETS[TARGET], list(x.shape)
     cores = math.gcd(len(x), target.cores)
     labels = [list(y.shape) for y in ys]
@@ -96,6 +97,16 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     if stats:
         kinds |= {"b": small, "e": small}
     momentum = next((m.momentum for m in keep.values()), None)
+    fixed, times = {}, 1.0  # W, M: weight decay and lr_scale of every number where groups differ; times: else lr_scale
+    if groups:
+        decays, scales = zip(*(groups[n] for n in params))
+        if len(set(decays)) > 1:
+            fixed["W"] = [w * (1 if optimizer.decoupled else 1 / scale) for w in decays]  # as decay in optim/ takes it
+        optimizer = dataclasses.replace(optimizer, params=None, weight_decay=decays[0])
+        if len(set(scales)) > 1:
+            fixed["M"] = scales
+        else:  # not into the factor of apply: that might fall below the normal range of f16
+            times = scales[0]
 
     def grad(x, *rest):
         n = len(ys) + len(weights)
@@ -111,12 +122,15 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
         def total(part=lambda v: v):
             return functools.reduce(hbir.add, [part(state.pop(0)) for _ in each])
 
-        state = list(state)
+        state, given = list(state[:len(state) - len(fixed)]), dict(zip(fixed, state[len(state) - len(fixed):]))
         lr, *undo = [lr] if optimizer.numbers == 1 else [
             hbir.slice(lr, begin=[0, 0, i], end=[1, 1, i + 1], step=[1, 1, 1]) for i in range(optimizer.numbers)]
         g, t = total(), total(lambda v: hbir.mul(v, const(1 / cores))) if stats else None  # the sum may not fit in f16
         p, r, *slots = [state.pop(0) for _ in range(2 + len(optimizer.slots))]
-        d, slots = optimizer.direction(g, slots, p, scale, *undo)
+        some = dataclasses.replace(optimizer, weight_decay=given["W"]) if "W" in given else optimizer
+        d, slots = some.direction(g, slots, p, scale, *undo)
+        if "M" in given or times != 1:
+            d = hbir.mul(d, given.get("M", const(times)))
         new = [*apply(p, r, d, lr, optimizer.factor(scale)), *slots]
         if stats:
             b, e = state
@@ -134,12 +148,14 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     os.makedirs(out, exist_ok=True)
     data = {"x": lift(x.shape)}
     sums = {"g": piece, "t": small} if stats else {"g": piece}
-    whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each}}
+    whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each},
+             **{k + "0": piece for k in fixed}}  # these do not change: one buffer, see runtime.cc
     for graph, inputs, outputs in (
         (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights,
                 **({"noise": [1, 1, sum(n for n, _ in noise)]} if noise else {})},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
-        (update, {"lr": [1, 1, optimizer.numbers], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds},
+        (update, {"lr": [1, 1, optimizer.numbers], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds,
+                  **{k: piece for k in fixed}},
          [k + "_n" for k in kinds] + ["done"]),
         (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
@@ -153,10 +169,15 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
             v = v.numpy().reshape(lift(v.shape))
             init[f"{kind}{i}"] = v.astype(np.float16)
             init[f"{rest}{i}"] = (v - init[f"{kind}{i}"]).astype(np.float16)
+    for kind, values in fixed.items():
+        for i, (v, w) in enumerate(zip(params.values(), values)):
+            init[f"{kind}{i}"] = np.full(lift(v.shape), w, np.float16)
     np.savez(os.path.join(out, "init.npz"), **init)
+    if fixed:
+        extra["fixed"] = list(fixed)
     if noise:
         extra["noise"] = noise
-    form = 10 if "cross_entropy" in extra else 9 if noise else 8 if optimizer.numbers > 1 else 7
+    form = 11 if fixed else 10 if "cross_entropy" in extra else 9 if noise else 8 if optimizer.numbers > 1 else 7
     meta = dict(format=form, target=TARGET, cores=cores,
                 params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,

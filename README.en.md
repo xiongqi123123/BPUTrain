@@ -93,7 +93,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
 - `loss`: `nn.CrossEntropyLoss`, also with `weight`, `ignore_index` and `label_smoothing`, or [one of your own](#custom-losses). The default `ignore_index=-100` has no effect, a label -100 is an error: give the labels to ignore another number, such as -1, and write `ignore_index=-1`.
-- `optimizer`: see [Support](#support).
+- `optimizer`: see [Support](#support). Parameters can be in groups as in PyTorch, e.g. no weight decay for biases and normalization layers: `bt.SGD([{"params": decay}, {"params": rest, "weight_decay": 0}], momentum=0.9, weight_decay=5e-4)`. A group may set its own `weight_decay` and `lr_scale`; its learning rate is the `lr` of `step` times `lr_scale`. Parameters with `lr_scale=0` stay as they are, to freeze some of them in fine-tuning, but that does not make training faster.
 - `example`: one batch of inputs and labels, used only for its shapes. The labels are a tensor or a list of tensors. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all. `BatchNorm` normalizes the share of each core on its own, like multi-GPU training in PyTorch by default.
 - `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
@@ -145,7 +145,7 @@ t.step(x, [target, weight], lr=0.01)
 | Activations | `ReLU`, `LeakyReLU`, `PReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus`, `GLU` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes, also with `weight`, `ignore_index` and `label_smoothing`, `reduction` `mean` or `sum`); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
-| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay) | |
+| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay); groups of parameters, each with its own `weight_decay` and `lr_scale` | |
 | Parallelism | all cores of one BPU | |
 
 An unsupported operator is reported by name before compilation starts.

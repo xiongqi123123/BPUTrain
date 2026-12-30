@@ -10,11 +10,13 @@ import json
 import os
 import sys
 import tempfile
+from unittest import mock
 
 import numpy as np
 import torch
 from torch import nn
 from torch.utils._pytree import tree_leaves
+from hbdk4.compiler import leap
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import bputrain as bt
@@ -31,6 +33,11 @@ LR = {"SGD": 0.05, "Adam": 1e-3, "AdamW": 1e-3, "RMSprop": 1e-4}  # RMSprop star
 def mlp(*sizes, bias=True):
     m = [l for a, b in zip(sizes, sizes[1:]) for l in (nn.Linear(a, b, bias=bias), nn.ReLU())]
     return nn.Sequential(*m[:-1])
+
+
+def parts(m):  # groups of the parameters of mlp(a, b, c): one that does not change, one without weight decay
+    return [dict(params=[m[0].weight], lr_scale=0), dict(params=[m[0].bias, m[2].bias], weight_decay=0, lr_scale=0.5),
+            dict(params=[m[2].weight])]
 
 
 class Residual(nn.Module):  # not a plain chain: a skip connection, functional relu, flattened input
@@ -265,6 +272,10 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
                 nn.CrossEntropyLoss(torch.linspace(0.5, 2, 10), ignore_index=-1, label_smoothing=0.1)),
     "smoothing": (lambda: mlp(784, 256, 10), (784,), 32, 10, 0.9,  # a sum, with weights as small as those of a mean
                   nn.CrossEntropyLoss(torch.linspace(2, 0.5, 10) / 32, label_smoothing=0.2, reduction="sum")),
+    "groups": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, weight_decay=5e-3, params=parts))),
+    "scaled": (lambda: mlp(784, 256, 10), (784,), 128, 10,  # one lr_scale for all
+               ("RMSprop", dict(weight_decay=1e-3, params=lambda m: [dict(params=list(m.parameters()), lr_scale=0.25)]))),
+    "groupsw": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("AdamW", dict(weight_decay=0.05, params=parts))),
     "nesterov": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, nesterov=True, weight_decay=5e-3))),
     "rmsprop": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", {})),
     "rmsmom": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", dict(alpha=0.9, momentum=0.9, weight_decay=0.01))),
@@ -328,7 +339,7 @@ def step(model, loss, x, y, cores, count):
 def check(name, out, jobs):
     make, shape, batch, classes, opt, *ce = MODELS[name]
     kind, args = ("SGD", dict(momentum=opt)) if isinstance(opt, float) else (opt[0], dict(opt[1]))
-    lr = args.pop("lr", LR[kind])
+    lr, split = args.pop("lr", LR[kind]), args.pop("params", None)
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
@@ -351,16 +362,22 @@ def check(name, out, jobs):
         more = {} if loss.reduction == "mean" else dict(loss_scale=batch)  # for gradients as large as those of a sum
         totals = [lambda out, y, n=n: part(out, y) / n for n in counted]
     pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
-    bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(**args), example=(x[0], pick(0)), out=d, jobs=jobs, **more)
+    groups = split(model) if split else None
+    bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(groups, **args), example=(x[0], pick(0)), out=d, jobs=jobs,
+               **more)
 
-    wd = 0.0 if kind == "AdamW" else args.get("weight_decay", 0.0)  # what of it is in the gradient
+    decays = {id(p): g.get("weight_decay", args.get("weight_decay", 0.0)) for g in groups or () for p in g["params"]}
+    wd = [0.0 if kind == "AdamW" else decays.get(id(p), args.get("weight_decay", 0.0)) for p in model.parameters()]
+    still = {id(p) for g in groups or () if g.get("lr_scale") == 0 for p in g["params"]}
     ref = dict(x=x.numpy().astype(np.float16) if x.is_floating_point() else x.numpy(), lr=lr, wd=wd)
+    ref |= {"frozen": [j for j, p in enumerate(model.parameters()) if id(p) in still]} if still else {}
     ref |= {f"y{i}": v.numpy() for i, v in enumerate(y if isinstance(y, list) else [y])}
     ref |= {f"out{i}": v.detach().numpy() for i, v in enumerate(tree_leaves(model.eval()(x[0])))}
     model.train()
     with open(os.path.join(d, "meta.json")) as f:
         cores = json.load(f)["cores"]
-    losses, opt = [], getattr(torch.optim, kind)(model.parameters(), lr, **args)
+    tensors = [dict(g, lr=lr * g.pop("lr_scale", 1)) for g in map(dict, groups)] if groups else model.parameters()
+    losses, opt = [], getattr(torch.optim, kind)(tensors, lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
         losses.append(step(model, totals[i % 8], x[i % 8], pick(i % 8), cores, i + 1))
@@ -419,12 +436,38 @@ def reject():
     ce, numbers = nn.CrossEntropyLoss(), torch.rand(8, 4)
     own = nn.BCEWithLogitsLoss(reduction="sum")
     own.weight = nn.Parameter(torch.ones(4))
-    try:
-        bt.SGD(nesterov=True)
-    except ValueError as e:
-        print(f"OK rejected: {e}")
-    else:
-        raise AssertionError("nesterov without momentum was accepted")
+    m = mlp(16, 16, 4)
+    for want, make in (("nesterov needs", lambda: bt.SGD(nesterov=True)),
+                       ("give the parameters", lambda: bt.SGD(0.9)),
+                       ("give lr_scale", lambda: bt.SGD([dict(params=m[0].parameters(), lr=0.1)])),
+                       ("momentum in a group", lambda: bt.SGD([dict(params=m.parameters(), momentum=0.5)])),
+                       ("parameters in no group", lambda: bt.compile(m, ce, bt.SGD(m[0].parameters()), (x, y), "/tmp/r")),
+                       ("in two groups", lambda: bt.compile(m, ce, bt.SGD([dict(params=m.parameters()),
+                                                                           dict(params=m[0].weight)]), (x, y), "/tmp/r"))):
+        try:
+            make()
+        except (TypeError, ValueError, RuntimeError) as e:
+            assert want in str(e), e
+            print(f"OK rejected: {e}")
+        else:
+            raise AssertionError(f"{want} was accepted")
+
+    def update(**opt):  # the update graph that compile makes
+        seen = {}
+
+        def build(graph, inputs, outputs, path, *_):
+            seen[graph.__name__] = str(leap.leap_export(graph, *(leap.TensorType(s, leap.float16) for s in inputs.values()),
+                                                        name="m").module.module)
+
+        with mock.patch("bputrain.compiler.build", build):
+            bt.compile(m, ce, bt.SGD(**opt), (x, y), "/tmp/r")
+        return seen["update"]
+
+    split = lambda w: [dict(params=[m[0].weight], weight_decay=w), dict(params=[m[0].bias, *m[2].parameters()])]
+    for number in np.float32(5e-4), torch.tensor(5e-4):  # not a float, but still a number
+        assert update(weight_decay=number) == update(weight_decay=5e-4), number
+        assert update(params=split(number)) == update(params=split(5e-4)), number
+    print("OK weight_decay of numpy and torch: the same update graphs as with a float")
     for want, model, loss, x, *other in (
         ("2 or 4 dimensions", nn.Sequential(nn.Unflatten(1, (2, 2, 2, 2)), nn.BatchNorm3d(2), nn.Flatten(),
                                             nn.Linear(16, 4)), ce, x),

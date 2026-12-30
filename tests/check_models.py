@@ -58,7 +58,8 @@ def check(d):
     weights = lambda: [t.state_dict()[n] for n in names]
     w0 = weights()
     outs = max(norm(v - ref[f"out{i}"]) / norm(ref[f"out{i}"]) for i, v in enumerate(predict(t, x[0])))
-    losses, stats, wd = [], [n for n, _ in t.meta["stats"]], float(ref["wd"]) / t.meta["scale"]
+    losses, stats = [], [n for n, _ in t.meta["stats"]]
+    wd = np.broadcast_to(ref["wd"], len(names)) / t.meta["scale"]  # one for each parameter, or for all
     apart = lambda a, b: np.max([norm(a[k] - b[k]) / norm(np.sqrt(b[k[:-4] + "var"]) if k.endswith("mean") else b[k])
                                  for k in stats] or 0)
     for i in range(len(ref["losses"])):
@@ -69,9 +70,10 @@ def check(d):
             for j, w in enumerate(weights()):
                 v = w0[j] - w if slot is None else t._session.read(f"{slot}{j}", w.shape).astype(np.float64)
                 v = v * np.sign(w0[j] - w) if slot == "s" else v / (1 - t.meta["betas"][0]) if slot == "m" else v
-                g.append(cos(v - wd * w0[j] if slot else v, ref[f"g{j}"]))
+                g.append(cos(v - wd[j] * w0[j] if slot else v, ref[f"g{j}"]))
             off = apart(t.state_dict(), ref)
     w1 = weights()
+    frozen = all(np.array_equal(w1[j], w0[j]) for j in ref["frozen"]) if "frozen" in ref.files else None  # lr_scale 0
     # Where the gradient is 0, as for the bias of the keys in attention, PyTorch has rounding errors, and Adam makes steps
     # of them as large as any other: those numbers do not count
     live = [np.abs(ref[f"g{j}"]) >= 1e-6 * np.abs(ref[f"g{j}"]).max() for j in range(len(names))]
@@ -148,9 +150,9 @@ def check(d):
         same = same and equal == [True, True, False]
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
-    ok = ok and same and ahead and exact and strict and still and off < 0.003
+    ok = ok and same and ahead and exact and strict and still and frozen is not False and off < 0.003
     print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, resumed {exact}, "
-          f"bad input rejected {strict})", flush=True)
+          f"bad input rejected {strict}{'' if frozen is None else f', lr_scale 0 unchanged {frozen}'})", flush=True)
     return ok
 
 

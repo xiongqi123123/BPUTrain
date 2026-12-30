@@ -1,5 +1,8 @@
 """What an optimizer provides, what several of them share, and how every optimizer changes the weights."""
 
+from dataclasses import field
+
+from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
 from ..ops.base import const
@@ -7,10 +10,46 @@ from ..ops.base import const
 EPS = 2.0**-14  # smallest normal f16 number, for gradients summed over the batch
 
 
+GROUP = "weight_decay", "lr_scale"  # what may differ between groups of parameters
+
+
+def params():
+    """The first field of every optimizer: the parameters of the model, or groups of them, see Optimizer.__post_init__."""
+    return field(default=None, repr=False, compare=False)
+
+
 class Optimizer:
     slots = ()  # one letter per f16 tensor kept for each parameter besides p and r; they start at zero
     betas = None  # for bias correction, which Trainer applies to lr
     numbers = 1  # 2: direction also gets what undoes the bias correction of lr
+    decoupled = False  # weight_decay does not go into the gradient, but straight into the weights
+
+    def __post_init__(self):
+        """params as in torch.optim, None for all parameters alike, else a list of dicts: params, and GROUP if not as for
+        the optimizer. The lr of step times lr_scale is that of a group."""
+        if self.params is None:
+            return
+        try:
+            given = list(self.params)
+        except TypeError:
+            given = None
+        if not given or not all(isinstance(v, dict) or hasattr(v, "requires_grad") for v in given):
+            raise TypeError(f"params {self.params!r}: give the parameters, or groups of them as dicts, and all else by "
+                            f"name, as in {type(self).__name__}(model.parameters(), weight_decay=0.01)")
+        groups = []
+        for group in given if isinstance(given[0], dict) else [{"params": given}]:
+            if not isinstance(group, dict):
+                raise TypeError("params: either parameters or dicts, not both")
+            if "lr" in group:
+                raise ValueError("lr in a group of parameters: give lr_scale, the lr of step is multiplied with it")
+            if other := set(group) - {"params", *GROUP}:
+                raise NotImplementedError(f"{', '.join(sorted(other))} in a group of parameters: only {' and '.join(GROUP)} "
+                                          "may differ")
+            tensors = group["params"]
+            tensors = [tensors] if hasattr(tensors, "requires_grad") else list(tensors)
+            groups.append(dict(params=tensors, weight_decay=float(group.get("weight_decay", self.weight_decay)),
+                               lr_scale=float(group.get("lr_scale", 1.0))))
+        self.params = groups
 
     def direction(self, g, slots, p, scale, *undo):
         """g: gradient of the batch sum, which is 1 / scale times that of the loss. Returns d, for
@@ -21,9 +60,11 @@ class Optimizer:
         return scale  # for a d that grows with the gradient
 
 
-def decay(g, p, weight):
-    """The gradient with weight decay."""
-    return hbir.add(g, hbir.mul(p, const(weight))) if weight else g
+def decay(g, p, weight, scale):
+    """The gradient with weight decay. For groups of parameters weight is a tensor, one number for each, already / scale."""
+    if isinstance(weight, ir.Value):  # anything else is a number, also one of numpy or torch
+        return hbir.add(g, hbir.mul(p, weight))
+    return hbir.add(g, hbir.mul(p, const(weight / scale))) if weight else g
 
 
 def rms(s, q, g, beta):

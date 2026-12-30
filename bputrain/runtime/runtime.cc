@@ -159,7 +159,12 @@ struct Trainer {
     return {m.phyAddr + offset, static_cast<char *>(m.virAddr) + offset, m.memSize - offset};
   }
 
-  hbUCPSysMem state(char kind, int i) const { return part({kind, char('0' + cur)}, offsets.at(i) * 2); }
+  // Steps take turns on two buffers of each kind of state, see cur, but W and M (groups of parameters) do not change
+  std::string buffer(char kind, bool next = false) const {
+    return {kind, std::isupper(static_cast<unsigned char>(kind)) ? '0' : char('0' + (next ? 1 - cur : cur))};
+  }
+
+  hbUCPSysMem state(char kind, int i) const { return part(buffer(kind), offsets.at(i) * 2); }
 
   // where core c finds a tensor of a model, by the names in targets.py
   hbUCPSysMem place(const Model &m, const std::string &n, int c) const {
@@ -173,7 +178,7 @@ struct Trainer {
     int64_t at = c * m.size(n);
     if (n.find("core") == 1) return part(n[0] + n.substr(5), at);
     bool next = n.size() > 1;  // p_n
-    return part({n[0], char('0' + (next ? 1 - cur : cur))}, at);
+    return part(buffer(n[0], next), at);
   }
 
   void run(Model &m) {
@@ -367,7 +372,7 @@ int bt_state(Trainer *t, char kind, int i, void *data, int64_t size, int write) 
     auto m = t->state(kind, i);
     if (size > static_cast<int64_t>(m.memSize))
       throw std::runtime_error("state of " + std::to_string(size) + " bytes is too large");
-    auto &all = t->mem.at({kind, char('0' + t->cur)});
+    auto &all = t->mem.at(t->buffer(kind));
     if (!write) check(hbUCPMemFlush(&all, HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
     std::memcpy(write ? m.virAddr : data, write ? data : m.virAddr, size);
     if (write) check(hbUCPMemFlush(&all, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");

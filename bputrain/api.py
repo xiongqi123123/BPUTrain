@@ -55,7 +55,20 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     if not isinstance(optimizer, compiler.Optimizer):
         raise NotImplementedError(f"optimizer {optimizer}: use one of bputrain, such as bt.SGD or bt.Adam")
     if frozen := [n for n, p in model.named_parameters() if not p.requires_grad]:
-        raise NotImplementedError(f"frozen parameters are not supported: {frozen}")
+        raise NotImplementedError(f"frozen parameters are not supported: {frozen}; keep requires_grad and put them in a "
+                                  "group with lr_scale=0, see the optimizer")
+    groups = None  # weight_decay and lr_scale by name of the parameter
+    if optimizer.params is not None:
+        named, groups = {id(p): n for n, p in model.named_parameters()}, {}
+        for group in optimizer.params:
+            for p in group["params"]:
+                if id(p) not in named:
+                    raise ValueError("params of the optimizer: a tensor that is not a parameter of the model")
+                if named[id(p)] in groups:
+                    raise ValueError(f"{named[id(p)]} is in two groups of parameters")
+                groups[named[id(p)]] = group["weight_decay"], group["lr_scale"]
+        if left := [n for n in named.values() if n not in groups]:
+            raise ValueError(f"parameters in no group: {left}; with lr_scale 0 they stay as they are")
     model, x, y = copy.deepcopy(model).float().cpu(), example[0].detach().cpu(), example[1]
     x = x.long() if x.dtype in (torch.int32, torch.int64) else x.float()
     with torch.no_grad():
@@ -106,7 +119,7 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
         _check_sum(total, output, ys, len(x) // 2)
         _check_sum(total, output, [torch.rand_like(v) for v in ys], len(x) // 2)  # zeros may hide a division by their sum
     compiler.write_package(model, total, scale, optimizer, x, ys, out, jobs, [list(v.shape) for v in outs],
-                           single=single, classes=classes, **({"cross_entropy": each} if each else {}))
+                           groups, single=single, classes=classes, **({"cross_entropy": each} if each else {}))
 
 
 def _check_sum(loss, output, ys, half):

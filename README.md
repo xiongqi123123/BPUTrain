@@ -93,7 +93,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
 - `loss`：`nn.CrossEntropyLoss`，可以带 `weight`、`ignore_index`、`label_smoothing`，或者[自己写的损失](#自定义损失)。默认的 `ignore_index=-100` 不起作用，标签里出现 -100 会报错：要忽略的标签请换成别的编号，例如 -1，并写明 `ignore_index=-1`。
-- `optimizer`：见[支持范围](#支持范围)。
+- `optimizer`：见[支持范围](#支持范围)。可以像 PyTorch 那样分组，例如偏置和归一化层不做权重衰减：`bt.SGD([{"params": decay}, {"params": rest, "weight_decay": 0}], momentum=0.9, weight_decay=5e-4)`。每组可以另设 `weight_decay` 和 `lr_scale`，这一组的学习率是 `step` 的 `lr` 乘 `lr_scale`；`lr_scale=0` 的参数保持不变，可以在微调时冻结一部分，但训练不会因此变快。
 - `example`：一个 batch 的输入和标签，只用来确定形状。标签是一个张量或一组张量。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
 - `out`：训练包的输出目录。
 - `jobs`：编译线程数。
@@ -145,7 +145,7 @@ t.step(x, [target, weight], lr=0.01)
 | 激活函数 | `ReLU`、`LeakyReLU`、`PReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus`、`GLU` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`（2–100 类，可以带 `weight`、`ignore_index`、`label_smoothing`，`reduction` 为 `mean` 或 `sum`）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
-| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减） | |
+| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减）；参数分组，每组可以另设 `weight_decay` 和 `lr_scale` | |
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。
