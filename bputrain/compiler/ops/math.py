@@ -169,9 +169,16 @@ def _reduce(f, n, x, dims, keep):
 
 @op("aten.sum.dim_IntList", node=True)
 def sum_dims(n, x, dims, keep=False):
+    if n.args[0].meta["val"].dtype == torch.bool:  # how many: how backward of amax shares between equal numbers
+        x = hbir.where(x, const(1), const(0))
     return _reduce(hbir.reduce_sum, n, x, dims, keep)
 
 
 @op("aten.mean.dim", node=True)
 def mean_dims(n, x, dims, keep=False):  # nn.AdaptiveAvgPool2d(1) as well
     return _reduce(hbir.reduce_mean, n, x, dims, keep)
+
+
+@op("aten.amax.default", node=True)
+def amax(n, x, dims, keep=False):
+    return _reduce(hbir.reduce_max, n, x, dims, keep)

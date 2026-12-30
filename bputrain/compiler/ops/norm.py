@@ -1,10 +1,13 @@
-"""Batch normalization: over all dimensions but the channels, on (N,H,W,C) or (1,N,C)."""
+"""Batch normalization, over all dimensions but the channels, on (N,H,W,C) or (1,N,C), and layer normalization."""
 
 import math
 
+import numpy as np
+from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
-from .base import const, lift, op
+from .base import axis, const, lift, op
+from .shape import _reshape, _whole
 
 
 def _over(reduce, x, *_):
@@ -20,8 +23,8 @@ def _args(n, x, *channels):
     return math.prod(x.type.shape[:-1]), *(v if v is None else hbir.reshape(v, shape) for v in channels)
 
 
-def _affine(x, scale, w, b):
-    y = hbir.mul(x, scale if w is None else hbir.mul(scale, w))
+def _affine(x, w, b):
+    y = x if w is None else hbir.mul(x, w)
     return y if b is None else hbir.add(y, b)
 
 
@@ -36,7 +39,7 @@ def batch_norm(n, x, w, b, training, _, eps):
     mean = _over(hbir.reduce_mean, x)
     x = n.meta["centered"] = hbir.sub(x, mean)
     inv = hbir.reciprocal(hbir.sqrt(hbir.add(_over(hbir.reduce_mean, hbir.mul(x, x)), const(eps))))
-    return _affine(x, inv, w, b), *_flat(mean, inv)
+    return _affine(x, inv if w is None else hbir.mul(inv, w), b), *_flat(mean, inv)
 
 
 @op("aten.native_batch_norm_backward.default", node=True)
@@ -55,7 +58,43 @@ def batch_norm_backward(n, d, x, w, mean, var, _, inv, training, eps, mask):
 @op("aten._native_batch_norm_legit_no_training.default", node=True)
 def batch_norm_predict(n, x, w, b, mean, var, _, eps):
     _, w, b, mean, var = _args(n, x, w, b, mean, var)
-    return _affine(hbir.sub(x, mean), hbir.reciprocal(hbir.sqrt(hbir.add(var, const(eps)))), w, b), None, None
+    x, inv = hbir.sub(x, mean), hbir.reciprocal(hbir.sqrt(hbir.add(var, const(eps))))
+    return _affine(x, inv if w is None else hbir.mul(inv, w), b), None, None
+
+
+def _inverse(x, mean, eps):
+    """1 / sqrt(variance + eps) of centered x. In f32: the square of 256 is too large for f16."""
+    var = mean(hbir.mul(x, x, output_type=ir.F32Type.get()))
+    inv = hbir.reciprocal(hbir.sqrt(hbir.add(var, np.full([1] * len(x.type.shape), eps, np.float32))))
+    return hbir.cast_type(inv, output_type=ir.F16Type.get())
+
+
+def _layers(n, x, size, w):
+    """The dimensions to normalize over and the others; w, of this size, in a shape that broadcasts to x."""
+    rank = len(n.args[0].meta["val"].shape)
+    over = [axis(d, rank) for d in range(rank - len(size), rank)]
+    return over, [i for i in range(len(x.type.shape)) if i not in over], w and _whole(w, [1] * (rank - len(size)) + size)
+
+
+@op("aten.native_layer_norm.default", node=True)
+def layer_norm(n, x, size, w, b, eps):
+    over, _, w = _layers(n, x, size, n.args[2])
+    mean = hbir.reduce_mean(x, over)
+    x = hbir.sub(x, mean)
+    inv = _inverse(x, lambda v: hbir.reduce_mean(v, over), eps)
+    y = n.meta["normal"] = hbir.mul(x, inv)
+    return _affine(y, w, _layers(n, x, size, n.args[3])[2]), mean, inv
+
+
+@op("aten.native_layer_norm_backward.default", node=True)
+def layer_norm_backward(n, d, x, size, mean, inv, w, b, mask):
+    over, others, w = _layers(n, x, size, n.args[5])
+    y = n.args[3].args[0].meta["normal"]
+    dw, db = (_reshape(hbir.reduce_sum(v, others), [1] * (len(n.args[0].meta["val"].shape) - len(size)) + size, size)
+              for v in (hbir.mul(d, y), d))
+    d = d if w is None else hbir.mul(d, w)
+    along = hbir.mul(y, hbir.reduce_mean(hbir.mul(d, y), over))
+    return hbir.mul(hbir.sub(hbir.sub(d, hbir.reduce_mean(d, over)), along), inv), dw, db
 
 
 def variance(inv, eps, count):

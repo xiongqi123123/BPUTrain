@@ -6,6 +6,7 @@ from torch._decomp import get_decompositions
 from torch.func import functional_call, functionalize, grad_and_value, vjp
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.subgraph_rewriter import replace_pattern_with_filters
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.overrides import TorchFunctionMode
 
@@ -25,9 +26,28 @@ def bce_with_logits(x, t, weight=None, size_average=None, reduce=None, reduction
     return each if reduction == "none" else each.sum() if reduction == "sum" else each.mean()
 
 
+def group_norm(x, groups, weight=None, bias=None, eps=1e-5):
+    """From layer_norm: the gradient that PyTorch records for group_norm has 1 / std^3 in it, too large for f16."""
+    y = F.layer_norm(x.reshape(len(x), groups, -1), [x[0].numel() // groups], eps=eps).reshape(x.shape)
+    each = [-1] + [1] * (x.dim() - 2)
+    y = y if weight is None else y * weight.view(each)
+    return y if bias is None else y + bias.view(each)
+
+
+def rms_norm(x, shape, weight=None, eps=None):
+    """Divided by the largest number first: the square of 256 is too large for f16."""
+    over = list(range(-len(shape), 0))
+    part = 1 / x.detach().abs().amax(over, True).clamp(min=1)
+    y = x * part
+    y = y / ((y * y).mean(over, True) + (torch.finfo(x.dtype).eps if eps is None else eps) * part * part).sqrt()
+    return y if weight is None else y * weight
+
+
 class _ForF16(TorchFunctionMode):
+    INSTEAD = {F.binary_cross_entropy_with_logits: bce_with_logits, F.group_norm: group_norm, F.rms_norm: rms_norm}
+
     def __torch_function__(self, f, types, args=(), kwargs=None):
-        return (bce_with_logits if f is F.binary_cross_entropy_with_logits else f)(*args, **(kwargs or {}))
+        return self.INSTEAD.get(f, f)(*args, **(kwargs or {}))
 
 
 # whose gradients make_fx records as several operators; record makes one of them again
@@ -35,7 +55,7 @@ WHOLE = {torch.ops.aten.silu_backward.default: nn.functional.silu, torch.ops.ate
 
 
 def _expand(f, *args):
-    with _ForF16():
+    with _ForF16(), sdpa_kernel(SDPBackend.MATH):  # attention as separate operators
         gm = make_fx(functionalize(f, remove="mutations"), SIMPLER)(*args)  # no operator that writes into its input
     gm.graph.eliminate_dead_code()
     return gm
@@ -105,4 +125,8 @@ def trace(model, loss, x, ys):
     model.train()
     for name, m in keep.items():
         m.forward = batch_only(name, m)
-    return record(backward, list(params), x, ys), forward, counts
+    old = dict(model.named_buffers())
+    back = record(backward, list(params), x, ys)
+    if new := [n for n, b in model.named_buffers() if b is not old.get(n)]:
+        raise NotImplementedError(f"{', '.join(new)}: the model changes this buffer in training, only BatchNorm can")
+    return back, forward, counts

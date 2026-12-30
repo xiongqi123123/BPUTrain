@@ -3,7 +3,7 @@
 import torch
 from hbdk4.compiler.ops import hbir
 
-from .base import const, op, value
+from .base import axis, const, op, value
 from .lut import lut
 from .math import clamp
 
@@ -119,6 +119,21 @@ def leaky_relu(x, slope=0.01):
 @op("aten.leaky_relu_backward.default")
 def leaky_relu_backward(grad, x, slope, _):
     return hbir.where(hbir.greater(x, const(0)), grad, hbir.mul(grad, const(slope)))
+
+
+def _dim(n, dim):
+    return axis(dim, len(n.meta["val"].shape))
+
+
+@op("aten._softmax.default", node=True)
+@op("aten._safe_softmax.default", node=True)  # of scaled_dot_product_attention
+def softmax(n, x, dim, *_):
+    return hbir.softmax(x, _dim(n, dim))
+
+
+@op("aten._softmax_backward_data.default", node=True)
+def softmax_backward(n, grad, y, dim, _):
+    return hbir.mul(y, hbir.sub(grad, hbir.reduce_sum(hbir.mul(grad, y), [_dim(n, dim)])))
 
 
 @op("aten.hardtanh.default")  # nn.ReLU6 as well

@@ -119,6 +119,18 @@ class Activations(nn.Module):  # each for some of the features
         return self.out(torch.cat([f(v) for f, v in zip(self.ALL, self.inp(x).split(32, -1))], -1))
 
 
+class Transformer(nn.Module):  # of a sequence of 12 vectors; the first layer normalizes before and the second after
+    def __init__(self):
+        super().__init__()
+        self.inp, self.pos = nn.Linear(16, 32), nn.Parameter(torch.randn(1, 12, 32) * 0.02)
+        self.layers = nn.Sequential(*(nn.TransformerEncoderLayer(32, 4, 64, 0.0, f, batch_first=True, norm_first=first)
+                                      for f, first in (("gelu", True), ("relu", False))))
+        self.norm, self.out = nn.GroupNorm(4, 12), nn.Linear(32, 5)
+
+    def forward(self, x):
+        return self.out(self.norm(self.layers(self.inp(x) + self.pos)).mean(1))
+
+
 class Shapes(nn.Module):  # what moves elements around, also in 5 dimensions
     def __init__(self):
         super().__init__()
@@ -221,6 +233,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "csp": (Csp, (3, 16, 16), 64, 10, ("SGD", dict(momentum=0.9, lr=0.01))),
     "functions": (Functions, (100,), 64, 5, 0.9),
     "activations": (Activations, (100,), 64, 5, 0.9),
+    "transformer": (Transformer, (12, 16), 64, 5, ("SGD", dict(momentum=0.9))),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "boxes": (Boxes, (100,), 64, None, 0.9),  # None: labels and loss of its own, the labels a list of 3
     "scales": (Scales, (3, 16, 16), 64, None, 0.9),
@@ -297,6 +310,20 @@ class Noise(nn.Linear):
         return super().forward(x + torch.randn_like(x))
 
 
+class Average(nn.Linear):  # subtracts a running mean of its own
+    def __init__(self, a, b, inplace):
+        super().__init__(a, b)
+        self.register_buffer("mean", torch.zeros(a))
+        self.inplace = inplace
+
+    def forward(self, x):
+        if self.training and self.inplace:
+            self.mean.mul_(0.9).add_(x.detach().mean(0) * 0.1)
+        elif self.training:
+            self.mean = self.mean * 0.9 + x.detach().mean(0) * 0.1
+        return super().forward(x - self.mean)
+
+
 def reject():
     """What the BPU cannot train must fail before the long compile, and name the reason."""
     x, y = torch.rand(8, 16), torch.randint(0, 4, (8,))
@@ -324,6 +351,8 @@ def reject():
         ("elu.default with (1000000.0", nn.Sequential(nn.Linear(16, 4), nn.ELU(1e6)), ce, x),
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
+        ("mean: the model changes this buffer", Average(16, 4, False), ce, x),
+        ("mutate a captured Tensor", Average(16, 4, True), ce, x),
         ("does not depend on: ['bias']", Idle(16, 4), ce, x),
         ("0.weight", frozen, ce, x),
         ("native::MaxPool", nn.Sequential(nn.MaxPool2d(2, 1, dilation=2), nn.Flatten(), nn.Linear(4, 4)), ce,  # on the CPU

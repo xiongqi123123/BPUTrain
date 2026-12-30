@@ -139,7 +139,8 @@ t.step(x, [target, weight], lr=0.01)
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing | other normalizations, Transformers |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing | |
+| Attention | `MultiheadAttention`, `TransformerEncoderLayer` and `TransformerDecoderLayer` (with `dropout=0`), `scaled_dot_product_attention`, or your own from `softmax` and matrix products | `Embedding`, `Dropout` |
 | Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |

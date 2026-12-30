@@ -42,6 +42,7 @@ def view(n, x, *_):
 
 
 @op("aten.expand.default", node=True)
+@op("aten.repeat.default", node=True)
 def expand(n, x, _):
     old, new = _shape(n.args[0]), _shape(n)
     x = _reshape(x, old, [1] * (len(new) - len(old)) + old)

@@ -17,6 +17,11 @@ def mm(n, a, b):
     return product((a, hbir.reshape(times(top, most), top.type.shape)), (transpose(b), None))
 
 
+@op("aten.bmm.default", node=True)
+def bmm(n, a, b):
+    return product(quantized(n.args[0]), quantize(transpose(b)))
+
+
 @op("aten.addmm.default", node=True)
 def addmm(n, bias, a, b):
     return hbir.add(mm(n, a, b), bias)
