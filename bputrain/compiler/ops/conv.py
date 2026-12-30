@@ -110,8 +110,8 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         wt = hbir.reshape(transpose(hbir.reshape(qw, [groups, out, k, c]), [0, 3, 2, 1]), [groups * c, *kernel, out])
         first = [p - e * (s - 1) for p, e, s in zip(padding, dilation, kernel)]
         dx = _conv((q, top), (wt, None), first, image, (1, 1), dilation, groups, turned=True)
-        if twice:
-            dx = hbir.reshape(hbir.reduce_sum(hbir.reshape(dx, [2, b, image[0] * image[1], groups * c]), [0]), x.type.shape)
+        if twice:  # reduce_sum would take longer
+            dx = hbir.add(*(hbir.slice(dx, [i, 0, 0, 0], [i + b, *x.type.shape[1:]], [1] * 4) for i in (0, b)))
 
     # every pixel of the window against every output channel, a few images per product, then the sum over these parts;
     # the parts take turns if the windows of all images are too large
