@@ -36,7 +36,7 @@ def _condition(n, a):
 
 
 def _divide(a, b):
-    return hbir.mul(a, const(1 / b)) if isinstance(b, np.ndarray) else hbir.div(a, b)
+    return hbir.mul(a, 1 / b) if isinstance(b, np.ndarray) else hbir.div(a, b)
 
 
 def _elementwise(f, names, get=_number):

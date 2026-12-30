@@ -15,12 +15,27 @@ from torch import nn
 
 F = nn.functional
 few = torch.arange(5)
+channel = torch.arange(1.0, 7)[:, None, None] / 4  # another number for each of 6 channels
+# images as wide as they have channels: numbers that end up in the wrong dimension are no error there, but change the result
+square = lambda f: lambda x, y, u, v: f(x[..., :6], y[..., :6], channel)
+compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5)
     "sigmoid": lambda x, y, u, v: x.sigmoid() + y,
     "silu": lambda x, y, u, v: F.silu(x),
     "silu 3-D": lambda x, y, u, v: F.silu(u),
     "arithmetic": lambda x, y, u, v: (x * 2 - y / 3 + 1) * (0.5 - y) - x.neg(),
     "divide": lambda x, y, u, v: u / (v * v + 1) + 1 / (u * u + 1) + (v * v + 1).reciprocal(),
+    "divide by channel": lambda x, y, u, v: x / torch.arange(1, 7)[:, None, None] + y / torch.arange(1.0, 9),
+    "divide by channel, square": lambda x, y, u, v: x[..., :6] / torch.arange(1, 7)[:, None, None],
+    "channels: add": square(lambda x, y, c: (x + c) ** 2 + (c + y) ** 3),
+    "channels: sub": square(lambda x, y, c: (x - c) ** 2 + (c - y) ** 3),
+    "channels: mul": square(lambda x, y, c: x * c + c * y),
+    "channels: div": square(lambda x, y, c: x / c + c / (y * y + 1)),
+    "channels: compare": square(lambda x, y, c: sum(
+        i * (f(x, c).float() * y + f(c, y).float() * x) for i, f in enumerate(compare, 1))),
+    "channels: where": square(lambda x, y, c: torch.where(x > 0, c, y) * x + torch.where(y > 0, x, c) * y),
+    "channels: condition": square(lambda x, y, c: torch.where(c > 0.6, x, y) * y + torch.where(c < x, x, y * 2)),
+    "channels: masked_fill": square(lambda x, y, c: x.masked_fill(c > 0.6, 0.5) * y + y.masked_fill(c > y, 2) * x),
     "power": lambda x, y, u, v: u**2 + v**3 * 0.1 + (u * u + 0.1) ** 0.5 + (v * v + 1) ** -1.5,
     "sqrt": lambda x, y, u, v: torch.sqrt(u * u + 0.1),
     "exp": lambda x, y, u, v: torch.exp(u),
