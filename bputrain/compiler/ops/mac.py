@@ -17,33 +17,32 @@ WIDEST = 5
 
 
 def quantize(x):
-    """f16 (B,M,K) -> int8, and for every row the largest |value|, which became 127."""
-    top = floor(hbir.reduce_max(hbir.abs(x), [-1]))
+    """f16 (B,M,K) -> int8, and for every row, or image if x is 4-D, the largest |value|, which became 127."""
+    top = floor(hbir.reduce_max(hbir.abs(x), [1, 2, 3] if len(x.type.shape) == 4 else [-1]))
     return int8(x, hbir.reciprocal(top)), top
 
 
 def quantized(n):
-    """quantize of an fx node, one scale for each of its rows or, if it is 4-D, images. Forward and backward share it:
-    where backward needs the columns instead, the scales go into the other side of the product, see relative."""
+    """quantize of an fx node. Forward and backward share it: where backward needs the columns instead, the scales go into
+    the other side of the product, see relative."""
     if "int8" not in n.meta:
-        x = value(n)
-        shape = x.type.shape
-        q, top = quantize(hbir.reshape(x, [1, shape[0], int(np.prod(shape[1:]))]) if len(shape) == 4 else x)
-        n.meta["int8"] = hbir.reshape(q, shape) if len(shape) == 4 else q, top
+        n.meta["int8"] = quantize(value(n))
     return n.meta["int8"]
 
 
 def relative(top):
-    """Scales (1,M,1) as a part <= 1, to multiply the other side with, and one number for the result."""
-    most = hbir.reduce_max(top, [1])
+    """Scales as a part <= 1, to multiply the other side with, and one number for the result."""
+    most = hbir.reduce_max(row(top), [3])
     return times(top, hbir.reciprocal(most)), most
 
 
 def times(top, number):
-    """Scales * one number. In 3 dimensions, or along another than the last, hbdk4 may crash: "invalid layout blocks"."""
-    shape = top.type.shape
-    flat = hbir.reshape(top, [1, 1, 1, int(np.prod(shape))])
-    return hbir.reshape(hbir.mul(flat, hbir.reshape(number, [1, 1, 1, 1])), shape)
+    return hbir.mul(row(top), number)
+
+
+def row(top):
+    """Scales as (1,1,1,n). In 3 dimensions, or along another than the last, hbdk4 may crash: "invalid layout blocks"."""
+    return hbir.reshape(top, [1, 1, 1, int(np.prod(top.type.shape))])
 
 
 def floor(top):

@@ -26,6 +26,14 @@ def shifted(x, at, size, step=(1, 1), fill=0.0):
                        step=[1, *step, 1]) for b in begin]
 
 
+def windows(x, rows, columns, size, step=(1, 1)):
+    """The images shifted(x, (i, j), size, step) for i in rows for j in columns as the channels of one."""
+    if len(columns) > 1:  # all columns, then all rows of them, takes fewer slices than every pixel for itself
+        x = hbir.concat(shifted(x, [(0, j) for j in columns], (x.type.shape[1], size[1]), (1, step[1])), 3)
+        columns, step = [0], (step[0], 1)
+    return hbir.concat(shifted(x, [(i, columns[0]) for i in rows], size, step), 3)
+
+
 def forward(size, kernel, stride, pad, dilation):
     """The offsets of the window's pixels, for shifted(x, offsets, size of the output, stride)."""
     at = [(i * dilation[0] - pad[0], j * dilation[1] - pad[1]) for i in range(kernel[0]) for j in range(kernel[1])]

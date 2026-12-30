@@ -13,8 +13,8 @@ def mm(n, a, b):
         return product(quantized(a), quantized(b.args[0]))
     b, top = quantized(b)
     part, most = relative(top)
-    a, top = quantize(hbir.mul(value(a), transpose(part)))
-    return product((a, times(top, most)), (transpose(b), None))
+    a, top = quantize(hbir.mul(value(a), hbir.reshape(part, [1, 1, b.type.shape[1]])))
+    return product((a, hbir.reshape(times(top, most), top.type.shape)), (transpose(b), None))
 
 
 @op("aten.addmm.default", node=True)
