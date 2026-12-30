@@ -74,13 +74,58 @@ def norm():  # without scale and offset, too
                          nn.BatchNorm1d(64, affine=False), nn.ReLU(), nn.Linear(64, 10))
 
 
+class Csp(nn.Module):  # what YOLO uses: SiLU, split and concatenated channels, pooling without a stride, upsampling
+    def __init__(self):
+        super().__init__()
+        layer = lambda a, b, stride=1: nn.Sequential(nn.Conv2d(a, b, 3, stride, 1, bias=False), nn.BatchNorm2d(b), nn.SiLU())
+        self.a, self.b, self.c, self.d = layer(3, 16, 2), layer(8, 8), layer(24, 32, 2), layer(48, 32)
+        self.pool, self.up = nn.MaxPool2d(5, 1, 2), nn.Upsample(scale_factor=2)
+        self.out = nn.Linear(32, 10)
+
+    def forward(self, x):
+        p, q = self.a(x).chunk(2, 1)
+        a = torch.cat([p, self.b(q) + q, q], 1)
+        b, c = self.c(a).split([8, 24], 1)
+        b = torch.cat([b, self.pool(b), c[:, :8]], 1)
+        return self.out(self.d(torch.cat([self.up(b), a], 1)).mean((2, 3)))
+
+
+class Functions(nn.Module):  # elementwise functions and conditions, as in the losses of detectors
+    def __init__(self):
+        super().__init__()
+        self.inp, self.out = nn.Linear(100, 200), nn.Linear(500, 5, bias=False)  # it would go back and forth, not far
+
+    def forward(self, x):
+        a, b, c, d = self.inp(x).split(50, -1)
+        return self.out(torch.cat([
+            torch.exp(-(a**2)), a.sigmoid() * b, torch.atan(b * 2), a / (c * c + 1), torch.sqrt(c * c + 0.1), torch.minimum(c, d),
+            torch.maximum(a, d).clamp(-0.5, 2), torch.where((b > 0) & (d < 0.5), d, b * 0.5), 1 / (d**2 + 1),
+            (c >= a).float() * nn.functional.silu(d)], -1))
+
+
+class Shapes(nn.Module):  # what moves elements around, also in 5 dimensions
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = nn.Conv2d(3, 12, 3, padding=1), nn.Conv2d(48, 24, 1)
+        self.out = nn.Linear(8, 10)
+
+    def forward(self, x):
+        h = nn.functional.relu(self.a(x))
+        h = torch.cat([h[..., i::2, j::2] for i in (0, 1) for j in (0, 1)], 1)
+        h = self.b(h)  # (N, 24, 8, 8)
+        p = h.view(-1, 3, 8, 8, 8).permute(0, 1, 3, 4, 2).reshape(-1, 192, 8)
+        q = h.flatten(2).transpose(1, 2).reshape(-1, 192, 8)
+        a, b = torch.stack([p, q], 1).unbind(1)
+        return self.out(nn.functional.relu(a + 0.5 * b.sigmoid() * h[:, 1:2, 3, :]).mean(1))
+
+
 def late():  # late in training: sure of class 0, and check makes that the right answer, so all gradients are tiny
     m = mlp(784, 256, 10)
     m[-1].bias.data[0] = 7
     return m
 
 
-MODELS = {  # model, input shape, batch, classes, momentum or arguments of SGD or "adam"
+MODELS = {  # model, input shape, batch, classes, momentum or arguments of SGD (lr: instead of LR) or "adam"
     "mnist": (lambda: mlp(784, 1024, 1024, 10), (784,), 512, 10, 0.9),
     "small": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9),
     "deep": (lambda: mlp(784, 512, 512, 512, 512, 10), (784,), 256, 10, 0.9),
@@ -95,6 +140,10 @@ MODELS = {  # model, input shape, batch, classes, momentum or arguments of SGD o
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
     "norm": (norm, (784,), 128, 10, 0.9),
     "resnet": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10, dict(momentum=0.9, weight_decay=5e-3)),
+    # at LR the smallest change grows until step 40: 0.1% of noise on the first weights moves the loss of PyTorch by 0.08
+    "csp": (Csp, (3, 16, 16), 64, 10, dict(momentum=0.9, lr=0.01)),
+    "functions": (Functions, (100,), 64, 5, 0.9),
+    "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "tiny": (lambda: resnet((16,), 1), (3, 16, 16), 64, 10, 0.9),  # as many channels as samples per core: broke hbdk4 once
 }
 
@@ -116,8 +165,8 @@ def step(model, x, y, cores):
 
 def check(name, out, jobs):
     make, shape, batch, classes, mom = MODELS[name]
-    adam, sgd = mom == "adam", mom if isinstance(mom, dict) else dict(momentum=mom)
-    lr = 1e-3 if adam else LR
+    adam, sgd = mom == "adam", dict(mom) if isinstance(mom, dict) else dict(momentum=mom)
+    lr = 1e-3 if adam else sgd.pop("lr", LR)
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
@@ -146,6 +195,11 @@ def check(name, out, jobs):
     print(f"OK {name}: torch loss {losses[0]:.4f} -> {losses[-1]:.4f}")
 
 
+class Noise(nn.Linear):
+    def forward(self, x):
+        return super().forward(x + torch.randn_like(x))
+
+
 def reject():
     """What the BPU cannot train must fail before the long compile, and name the reason."""
     x, y = torch.rand(8, 16), torch.randint(0, 4, (8,))
@@ -159,6 +213,8 @@ def reject():
          x.reshape(8, 1, 4, 4)),
         ("ceil_mode", nn.Sequential(nn.MaxPool2d(3, 1, ceil_mode=True), nn.Flatten(), nn.Linear(4, 4)), ce,
          x.reshape(8, 1, 4, 4)),
+        ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
+        ("randn_like", Noise(16, 4), ce, x),
         ("0.weight", frozen, ce, x),
         ("MSELoss", mlp(16, 16, 4), nn.MSELoss(), x),
     ):

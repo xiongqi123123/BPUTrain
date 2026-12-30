@@ -1,0 +1,122 @@
+"""x86 side: every operator, forward and backward, against PyTorch. hbdk4 runs the converted graphs itself, so nothing is
+compiled and all of it takes less than a minute; how fast they are and how a training goes is up to compile_models.py.
+
+  PYTHONPATH=. python3 tests/check_ops.py [case]...
+Fails if a gradient has cos < 0.9999 to autograd, or if hbdk4 would put an operator on the CPU. A new operator needs a case.
+"""
+
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+from torch import nn
+
+F = nn.functional
+few = torch.arange(5)
+CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5)
+    "sigmoid": lambda x, y, u, v: x.sigmoid() + y,
+    "silu": lambda x, y, u, v: F.silu(x),
+    "silu 3-D": lambda x, y, u, v: F.silu(u),
+    "arithmetic": lambda x, y, u, v: (x * 2 - y / 3 + 1) * (0.5 - y) - x.neg(),
+    "divide": lambda x, y, u, v: u / (v * v + 1) + 1 / (u * u + 1) + (v * v + 1).reciprocal(),
+    "power": lambda x, y, u, v: u**2 + v**3 * 0.1 + (u * u + 0.1) ** 0.5 + (v * v + 1) ** -1.5,
+    "sqrt": lambda x, y, u, v: torch.sqrt(u * u + 0.1),
+    "exp": lambda x, y, u, v: torch.exp(u),
+    "atan": lambda x, y, u, v: torch.atan(u * 3),
+    "minimum": lambda x, y, u, v: torch.minimum(u, v) * 2 + torch.max(u, v * 0.5),
+    "clamp": lambda x, y, u, v: u.clamp(min=0) + v.clamp(-1, 0.5) + u.clamp(max=0.3) * 2,
+    "where": lambda x, y, u, v: torch.where((u > 0) & (v < 0.5) | (u < -1), u * v, v) + (u >= v) * u,
+    "masked_fill": lambda x, y, u, v: u.masked_fill(v > 1, 0.5) * v,
+    "conditions": lambda x, y, u, v: ((u != v) ^ (u <= 0)).float() * v + torch.where(~(u > 0), v, u * 2),
+    "where 4-D": lambda x, y, u, v: (x > y).float() * x + torch.where(~(x > 0), y, x * 2),
+    "constant condition": lambda x, y, u, v: (few > 2) * u + torch.where((u > 0) & (few != 3), u, 0.0),
+    "constant branch": lambda x, y, u, v: torch.where(few < 1, v, u * v),
+    "one-hot": lambda x, y, u, v: ((u[..., :1] > 0).float() == few).float() * v,
+    "cat": lambda x, y, u, v: torch.cat([x, y * 2, x], 1) * torch.cat([y, x, x], 1),
+    "cat images": lambda x, y, u, v: torch.cat([torch.cat([x, y], 2), torch.cat([y, y], 2)], 3) ** 2,
+    "cat constants": lambda x, y, u, v: torch.cat([x, torch.zeros(4, 2, 8, 8)], 1) ** 2 + torch.stack(
+        [y[:, :2], torch.ones(4, 2, 8, 8), y[:, 2:4], y[:, 4:]], 2).flatten(1, 2),
+    "chunk": lambda x, y, u, v: x.chunk(2, 1)[0] * x.chunk(2, 1)[1],
+    "split": lambda x, y, u, v: (lambda p, q, r: p * q.sum(-1, keepdim=True) + r)(*u.split([2, 1, 2], -1)),
+    "slice": lambda x, y, u, v: x[:, 1:5:2, ::2, 1::3] ** 2,
+    "slice 3-D": lambda x, y, u, v: u[1:, 3:9] * v[:-1, -6:],
+    "select": lambda x, y, u, v: x[:, 2] * y[..., 1:2, :].squeeze(1)[:, 0:1] + x[..., -1].sum(1)[:, None, None],
+    "unbind": lambda x, y, u, v: (lambda a, b, c, d, e: torch.stack([a * b, c * d, e], -1))(*u.unbind(-1)),
+    "stack": lambda x, y, u, v: torch.stack([u, v * 2], 1) ** 2,
+    "upsample": lambda x, y, u, v: F.interpolate(x, scale_factor=2, mode="nearest") ** 2,
+    "upsample rows": lambda x, y, u, v: nn.Upsample(scale_factor=(3, 1))(x) ** 2,
+    "flatten": lambda x, y, u, v: x.flatten(2).transpose(1, 2).reshape(4, 128, 3) ** 2,
+    "5-D": lambda x, y, u, v: x.view(4, 2, 3, 8, 8).permute(0, 1, 3, 4, 2).reshape(4, 128, 3) ** 2,
+    "broadcast": lambda x, y, u, v: x * u[0, 0, :1] + y * u[0, :8, :1] + u[:, :6, :1, None] * x,
+    "focus": lambda x, y, u, v: torch.cat([x[..., i::2, j::2] for i in (0, 1) for j in (0, 1)], 1) ** 2,
+    "max pool": lambda x, y, u, v: F.max_pool2d(x, 2) ** 2,
+    "max pool 3": lambda x, y, u, v: F.max_pool2d(x, 3, 2, 1) * y[..., ::2, ::2],
+    "max pool 5": lambda x, y, u, v: F.max_pool2d(x, 5, 1, 2) * y,
+    "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
+    "log_softmax": lambda x, y, u, v: F.log_softmax(u * 2, -1),
+}
+
+
+def check(name):
+    """Runs the case with weights w on its outputs, so that every output counts."""
+    import numpy as np
+    from torch.func import grad_and_value
+
+    from bputrain import compiler
+    from bputrain.compiler.ops import lift, lower
+    from bputrain.compiler.trace import record
+    from bputrain.targets import TARGETS
+
+    f, build = CASES[name], sys.modules["bputrain.compiler.build"]
+    torch.manual_seed(0)
+    xs = [torch.randn(4, 6, 8, 8).mul(4).round() / 4 for _ in "xy"] + [torch.randn(4, 24, 5).half().float() for _ in "uv"]
+    w = torch.randn(f(*xs).shape).half().float()
+
+    def backward(xs, w):
+        grads, value = grad_and_value(lambda xs: (f(*xs) * w).sum())(xs)
+        return [value, *grads]
+
+    used = [i for i, r in enumerate(backward(xs, w)) if r.abs().max() > 0]  # the others would be constants
+    graph = record(lambda *v: [backward(*v)[i] for i in used], xs, w)
+    want, inputs, converted = graph(xs, w), {f"i{i}": x for i, x in enumerate([*xs, w])}, []
+
+    class Converted(Exception):
+        pass
+
+    def stop(m, **_):
+        converted.append(m[0])
+        raise Converted
+
+    build.compile = stop
+    try:
+        build.build(lambda *v: tuple(lower(graph, v)), {k: lift(x.shape) for k, x in inputs.items()},
+                    [f"o{i}" for i in used], "", TARGETS[compiler.TARGET], 1)
+    except Converted:
+        pass
+    names = [i.name for i in converted[0].inputs]
+    out = converted[0].feed({k: x.numpy().astype(np.float16).reshape(lift(x.shape)) for k, x in inputs.items() if k in names})
+    cos = []
+    for i, r in zip(used[1:], want[1:]):  # the loss may happen to be near 0
+        a, b = np.asarray(out[f"o{i}"], np.float64).ravel(), r.double().numpy().ravel()
+        cos.append(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
+    print("PASS" if min(cos) > 0.9999 else "FAIL", f"{name}: gradient cos", *(f"{c:.6f}" for c in cos))
+
+
+def run(name):  # in a process of its own: hbdk4 may crash
+    r = subprocess.run([sys.executable, __file__, "-", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = r.stdout.splitlines()
+    return next((l for l in lines if l.startswith(("PASS", "FAIL"))), f"FAIL {name}: {' '.join(lines[-1:])}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["-"]:
+        check(sys.argv[2])
+    else:
+        ok = True
+        with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+            for line in pool.map(run, sys.argv[1:] or CASES):
+                print(line, flush=True)
+                ok = ok and line.startswith("PASS")
+        sys.exit(not ok)

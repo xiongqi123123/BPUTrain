@@ -2,9 +2,13 @@
 
 import torch
 from torch import nn
-from torch.func import functional_call, grad_and_value
+from torch.func import functional_call, functionalize, grad_and_value
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn.modules.batchnorm import _BatchNorm
+
+
+def record(f, *args):
+    return make_fx(functionalize(f, remove="mutations"))(*args)  # no operator that writes into its input
 
 
 def norms(model):
@@ -50,8 +54,8 @@ def trace(model, x, y):
         return functional_call(model, dict(zip([*names, *kept], [*ps, *stats])), (x,))
 
     model.eval()
-    forward = make_fx(predict)(list(params), stats, x)
+    forward = record(predict, list(params), stats, x)
     model.train()
     for name, m in keep.items():
         m.forward = batch_only(name, m)
-    return make_fx(backward)(list(params), x, y), forward, counts
+    return record(backward, list(params), x, y), forward, counts

@@ -6,9 +6,9 @@ To add one, register a function in the file it belongs to, or in a new file here
     def relu(x):
         return hbir.relu(x)
 
-It gets HBIR values (constants as numpy arrays) in f16: 4-D tensors in the order N,H,W,C, others extended to 3-D. With
-@op(name, node=True) the fx node comes first, for the original shape (node.meta["val"].shape) or an input's input
-(value(node.args[0].args[0])).
+It gets HBIR values (constants as numpy arrays) in f16, conditions as booleans: 4-D tensors in the order N,H,W,C, those of
+less than 3 dimensions extended to 3-D. With @op(name, node=True) the fx node comes first, for the original shape
+(node.meta["val"].shape) or an input's input (value(node.args[0].args[0])).
 An operator that is not registered is an error, never a silent CPU fallback; so is one that hbdk4 puts on the CPU.
 """
 
@@ -26,7 +26,9 @@ __all__ = ["lift", "lower"]
 for _file in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{_file.name}")
 
-ONES, T, *SAME = (f"aten.{n}.default" for n in ("ones_like", "t", "detach", "lift_fresh_copy"))
+T, *SAME = (f"aten.{n}.default" for n in ("t", "detach", "lift_fresh_copy", "clone"))
+FILLED = {"aten.ones_like.default": torch.ones, "aten.zeros_like.default": torch.zeros, "aten.empty_like.default": torch.zeros}
+IGNORED = {"dtype", "layout", "device", "pin_memory", "memory_format"}  # all numbers are f16
 
 
 def lower(gm, values):
@@ -39,8 +41,15 @@ def lower(gm, values):
             n.replace_all_uses_with(n.args[0].args[0])
     g.eliminate_dead_code()
 
-    calls = {str(n.target) for n in g.nodes if n.op not in ("placeholder", "get_attr", "output")}
-    if bad := sorted(calls - OPS.keys() - {ONES}):
+    fixed, calls = set(), set()  # nodes that are constants, and the operators of the others
+    for n in g.nodes:
+        random = torch.Tag.nondeterministic_seeded in getattr(n.target, "tags", ())  # as a constant, the same in every step
+        if n.op == "get_attr" or n.op == "call_function" and not random and (
+                str(n.target) in FILLED or fixed.issuperset(n.all_input_nodes)):
+            fixed.add(n)
+        elif n.op == "call_function":
+            calls.add(str(n.target))
+    if bad := sorted(calls - OPS.keys()):
         raise NotImplementedError(f"no BPU lowering for: {', '.join(bad)}")
     for n in g.nodes:
         name = str(n.target)
@@ -51,11 +60,11 @@ def lower(gm, values):
             v = nhwc(next(values))
         elif n.op == "get_attr":  # a constant or a buffer of the model
             v = n.meta["val"] = getattr(gm, n.target)
-        elif name == ONES:
-            v = torch.ones(n.meta["val"].shape)
-        elif all(isinstance(a.meta["bpu"], torch.Tensor) for a in n.all_input_nodes):  # constants only
+        elif name in FILLED:
+            v = FILLED[name](n.meta["val"].shape)
+        elif n in fixed:
             v = n.target(*map_arg(n.args, lambda a: a.meta["bpu"]), **n.kwargs)
-        elif name not in OPS or n.kwargs:
+        elif n.kwargs.keys() - IGNORED:
             raise NotImplementedError(f"no BPU lowering for: {n.format_node()}")
         else:
             f, node = OPS[name]

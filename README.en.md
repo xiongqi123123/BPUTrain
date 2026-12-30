@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.1-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.2-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -119,7 +119,7 @@ for x, y in bt.prefetch(batches):
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | other normalizations, Transformers |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, `ReLU`, `SiLU`, `Sigmoid`, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing, arithmetic (e.g. residual connections), and elementwise functions such as `exp`, `sqrt`, `min`/`max` and `where` | other normalizations, Transformers |
 | Loss | `CrossEntropyLoss`, 2–100 classes | |
 | Optimizer | SGD (with or without momentum and weight decay), Adam | AdamW |
 | Parallelism | all cores of one BPU | |

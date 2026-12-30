@@ -22,9 +22,12 @@ def value(n):
 
 
 def lift(shape):
-    if len(shape) > 4:
-        raise NotImplementedError(f"{len(shape)}-D tensor {tuple(shape)}: at most 4 dimensions are supported")
     return [1] * (3 - len(shape)) + list(shape)
+
+
+def axis(dim, rank):
+    """Where the operators here have dimension dim of a PyTorch tensor with this many dimensions."""
+    return (0, 3, 1, 2)[dim] if rank == 4 else dim % rank + max(3 - rank, 0)
 
 
 def const(v):
