@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.0-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.1-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -51,6 +51,7 @@ loss = t.step(x, y, lr=0.1)
 | --- | --- | --- |
 | [MNIST 手写数字](examples/mnist) | 3 层全连接网络 | ✅ |
 | [CIFAR-10 图像分类](examples/cnn) | 3 层卷积的小型 CNN | ✅ |
+| [CIFAR-10 上的 ResNet-18](examples/resnet) | ResNet-18，1117 万参数 | ✅ |
 
 ## 快速开始
 
@@ -92,7 +93,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
 - `loss`、`optimizer`：见[支持范围](#支持范围)。
-- `example`：一个 batch 的输入和类别标签，只用来确定形状。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。
+- `example`：一个 batch 的输入和类别标签，只用来确定形状。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
 - `out`：训练包的输出目录。
 - `jobs`：编译线程数。
 
@@ -103,7 +104,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `step(x, y, lr)` | 训练一步，返回更新前的 loss。`y` 是整数类别标签，`lr` 每步都可以改 |
 | `predict(x)` | 返回 logits，样本数不限 |
 | `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后优化器从头开始，如动量归零 |
-| `state_dict()` | 以 numpy 数组返回权重 |
+| `state_dict()` | 以 numpy 数组返回权重和 `BatchNorm` 的滑动统计量 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
 
 **`bt.prefetch(batches)`**：逐个返回 `batches` 里的数据，同时在后台准备下一个，BPU 不用等 CPU。
@@ -118,9 +119,9 @@ for x, y in bt.prefetch(batches):
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`MaxPool2d`、`ReLU`、`Flatten`、加减乘（如残差连接） | 归一化、Transformer |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`MaxPool2d`、全局平均池化、`ReLU`、`Flatten`、加减乘（如残差连接） | 其他归一化、Transformer |
 | 损失 | `CrossEntropyLoss`，2–100 类 | |
-| 优化器 | SGD（可带动量）、Adam | AdamW |
+| 优化器 | SGD（可带动量、权重衰减）、Adam | AdamW |
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。

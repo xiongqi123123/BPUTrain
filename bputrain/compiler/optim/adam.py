@@ -21,7 +21,7 @@ class Adam(Optimizer):
     slots = ("m", "s", "q")
     scaled = False  # m / s does not depend on the scale of the gradient
 
-    def direction(self, g, slots):
+    def direction(self, g, slots, p, scale):
         (m, s, q), (b1, b2) = slots, self.betas
         m = hbir.add(hbir.mul(m, const(b1)), hbir.mul(g, const(1 - b1)))
         # s'^2 = b2 s^2 + g^2, so s' - s = (g^2 - (1 - b2) s^2) / (s' + s), on g and s divided by the larger one

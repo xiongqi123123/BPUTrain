@@ -40,9 +40,10 @@ def relative(top):
 
 
 def times(top, number):
-    """Scales * one number. Along any other dimension than the last, hbdk4 may crash with "invalid layout blocks"."""
+    """Scales * one number. In 3 dimensions, or along another than the last, hbdk4 may crash: "invalid layout blocks"."""
     shape = top.type.shape
-    return hbir.reshape(hbir.mul(hbir.reshape(top, [1, 1, int(np.prod(shape))]), number), shape)
+    flat = hbir.reshape(top, [1, 1, 1, int(np.prod(shape))])
+    return hbir.reshape(hbir.mul(flat, hbir.reshape(number, [1, 1, 1, 1])), shape)
 
 
 def floor(top):

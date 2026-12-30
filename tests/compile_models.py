@@ -1,11 +1,12 @@
 """x86 side of the step-2 check: compile models of different depth and width, and store what PyTorch float32 computes.
 
-  PYTHONPATH=. python3 tests/compile_models.py <out dir> <model>|reject
+  PYTHONPATH=. python3 tests/compile_models.py <out dir> <model>|reject [threads]
   then on the board: PYTHONPATH=. python3 tests/check_models.py <out dir>/*
-ref.npz: 8 batches, and from plain autograd + torch.optim.SGD: the first gradients, then losses and final weights of
-STEPS steps.
+ref.npz: 8 batches, and from plain autograd + torch.optim.SGD: gradients and running statistics of the first step, then
+losses and final weights of STEPS steps. Like the cores of the BPU, PyTorch normalizes every share of a batch on its own.
 """
 
+import json
 import os
 import sys
 
@@ -14,6 +15,9 @@ import torch
 from torch import nn
 
 import bputrain as bt
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../examples/resnet"))
+from model import build as resnet
 
 STEPS, LR = 40, 0.05
 
@@ -65,13 +69,18 @@ def windows():  # what ResNet and MobileNet use: strides, overlapping pooling, d
                          nn.Flatten(), nn.Linear(32 * 4 * 4, 10))
 
 
+def norm():  # without scale and offset, too
+    return nn.Sequential(nn.Linear(784, 256), nn.BatchNorm1d(256), nn.ReLU(), nn.Linear(256, 64, bias=False),
+                         nn.BatchNorm1d(64, affine=False), nn.ReLU(), nn.Linear(64, 10))
+
+
 def late():  # late in training: sure of class 0, and check makes that the right answer, so all gradients are tiny
     m = mlp(784, 256, 10)
     m[-1].bias.data[0] = 7
     return m
 
 
-MODELS = {  # model, input shape, batch, classes, momentum or "adam"
+MODELS = {  # model, input shape, batch, classes, momentum or arguments of SGD or "adam"
     "mnist": (lambda: mlp(784, 1024, 1024, 10), (784,), 512, 10, 0.9),
     "small": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9),
     "deep": (lambda: mlp(784, 512, 512, 512, 512, 10), (784,), 256, 10, 0.9),
@@ -84,12 +93,30 @@ MODELS = {  # model, input shape, batch, classes, momentum or "adam"
     "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
     "windows": (windows, (3, 32, 32), 32, 10, 0.9),
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
+    "norm": (norm, (784,), 128, 10, 0.9),
+    "resnet": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10, dict(momentum=0.9, weight_decay=5e-3)),
+    "tiny": (lambda: resnet((16,), 1), (3, 16, 16), 64, 10, 0.9),  # as many channels as samples per core: broke hbdk4 once
 }
 
 
-def check(name, out):
+def step(model, x, y, cores):
+    """Loss and gradients of a batch; running statistics get the average of what the shares of the cores make them."""
+    old, new, total = [b.clone() for b in model.buffers()], [], 0
+    for a, b in zip(x.chunk(cores), y.chunk(cores)):
+        for buffer, v in zip(model.buffers(), old):
+            buffer.copy_(v)
+        loss = nn.functional.cross_entropy(model(a), b, reduction="sum") / len(x)
+        loss.backward()
+        new.append([b.clone() for b in model.buffers()])
+        total += loss.item()
+    for buffer, *v in zip(model.buffers(), *new):
+        buffer.copy_(torch.stack(v).double().mean(0))
+    return total
+
+
+def check(name, out, jobs):
     make, shape, batch, classes, mom = MODELS[name]
-    adam = mom == "adam"
+    adam, sgd = mom == "adam", mom if isinstance(mom, dict) else dict(momentum=mom)
     lr = 1e-3 if adam else LR
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
@@ -97,20 +124,23 @@ def check(name, out):
     y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes)).argmax(-1)  # learnable labels
     if name == "late":
         y[:] = 0
-    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.Adam() if adam else bt.SGD(momentum=mom),
-               example=(x[0], y[0]), out=d)
+    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.Adam() if adam else bt.SGD(**sgd),
+               example=(x[0], y[0]), out=d, jobs=jobs)
 
-    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, logits=model(x[0]).detach().numpy())
+    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, wd=sgd.get("weight_decay", 0.0),
+               logits=model.eval()(x[0]).detach().numpy())
+    model.train()
+    with open(os.path.join(d, "meta.json")) as f:
+        cores = json.load(f)["cores"]
     ps, losses = model.parameters(), []
-    opt = torch.optim.Adam(ps, lr) if adam else torch.optim.SGD(ps, lr, momentum=mom)
+    opt = torch.optim.Adam(ps, lr) if adam else torch.optim.SGD(ps, lr, **sgd)
     for i in range(STEPS):
         opt.zero_grad()
-        l = nn.functional.cross_entropy(model(x[i % 8]), y[i % 8])
-        l.backward()
+        losses.append(step(model, x[i % 8], y[i % 8], cores))
         if i == 0:
             ref |= {f"g{j}": p.grad.numpy() * batch for j, p in enumerate(model.parameters())}
+            ref |= {k: b.numpy().copy() for k, b in model.named_buffers()}
         opt.step()
-        losses.append(l.item())
     ref |= {f"w{j}": p.detach().numpy() for j, p in enumerate(model.parameters())}
     np.savez_compressed(os.path.join(d, "ref.npz"), losses=losses, **ref)
     print(f"OK {name}: torch loss {losses[0]:.4f} -> {losses[-1]:.4f}")
@@ -142,4 +172,4 @@ def reject():
 
 
 if __name__ == "__main__":
-    reject() if sys.argv[2] == "reject" else check(sys.argv[2], sys.argv[1])
+    reject() if sys.argv[2] == "reject" else check(sys.argv[2], sys.argv[1], int(sys.argv[3]) if len(sys.argv) > 3 else 16)

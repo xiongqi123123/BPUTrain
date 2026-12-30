@@ -31,7 +31,8 @@ def compile(model, loss, optimizer, example, out, jobs=16):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
 
     Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. The cores of
-    the BPU share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600.
+    the BPU share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600. Each core
+    normalizes its own share, so batch normalization works as in PyTorch with one process per GPU.
     """
     from torch import nn
 
@@ -46,8 +47,8 @@ def compile(model, loss, optimizer, example, out, jobs=16):
     x, y = example[0].detach().float().cpu(), example[1].cpu()
     if y.shape != x.shape[:1] or y.is_floating_point():
         raise ValueError(f"example y must hold one class index per sample, got {y.dtype} {tuple(y.shape)}")
-    model = copy.deepcopy(model).float().cpu().train()
-    classes = model(x).shape[-1]
+    model = copy.deepcopy(model).float().cpu()
+    classes = model.eval()(x).shape[-1]
     if not 2 <= classes <= 100:
         raise NotImplementedError(f"{classes} classes: 2 to 100 are supported")  # range of log in compiler/ops/loss.py
     compiler.write_package(model, loss.reduction, optimizer, x, y, classes, out, jobs)
@@ -79,6 +80,7 @@ class Trainer:
             for k in init.files:
                 self._session.write(k, init[k])
         self._steps = 0  # since the optimizer started from zero
+        self._counters = dict(self.meta["counters"])
 
     def step(self, x, y, lr):
         """One training step; returns the loss before it, reduced as the nn.CrossEntropyLoss given to compile()."""
@@ -87,6 +89,7 @@ class Trainer:
             raise ValueError(f"expected x {self.meta['x']} and one integer label per sample, got x {list(x.shape)}, "
                              f"y {list(y.shape)} {y.dtype}")
         self._steps += 1
+        self._counters = {k: n + 1 for k, n in self._counters.items()}
         if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
             b1, b2 = self.meta["betas"]
             lr *= math.sqrt((1 - b2**self._steps) / (1 - b2)) / (1 - b1**self._steps)
@@ -107,9 +110,14 @@ class Trainer:
         return out
 
     def state_dict(self):
-        """float32 weights as numpy arrays, keyed and shaped like model.state_dict()."""
-        return {name: self._session.read(f"p{i}", shape).astype(np.float32) + self._session.read(f"r{i}", shape)
-                for i, (name, shape) in enumerate(self.meta["params"])}
+        """float32 weights and running statistics as numpy arrays, keyed and shaped like model.state_dict()."""
+        state = {name: self._session.read(f"{kind}{i}", shape).astype(np.float32) + self._session.read(f"{rest}{i}", shape)
+                 for i, (name, shape, kind, rest) in enumerate(self._tensors())}
+        return state | {k: np.int64(n) for k, n in self._counters.items()}
+
+    def _tensors(self):
+        """Name, shape and the two letters in targets.py of all that is trained or tracked."""
+        return [(*t, "p", "r") for t in self.meta["params"]] + [(*t, "b", "e") for t in self.meta["stats"]]
 
     def save(self, path):
         np.savez(path, **self.state_dict())
@@ -117,16 +125,16 @@ class Trainer:
     def load(self, path):
         with np.load(path) as f:
             new = {k: f[k].astype(np.float32) for k in f.files}
-        want = {name: tuple(shape) for name, shape in self.meta["params"]}
+        want = {name: tuple(shape) for name, shape, *_ in self._tensors()} | {k: () for k in self._counters}
         if {k: v.shape for k, v in new.items()} != want:
             raise ValueError(f"{path} does not match this model: expected {want}")
-        for i, name in enumerate(want):
+        for i, (name, _, kind, rest) in enumerate(self._tensors()):
             p = new[name].astype(np.float16)
-            self._session.write(f"p{i}", p)
-            self._session.write(f"r{i}", new[name] - p)
-            for slot in self.meta["slots"]:
+            self._session.write(f"{kind}{i}", p)
+            self._session.write(f"{rest}{i}", new[name] - p)
+            for slot in self.meta["slots"] if kind == "p" else ():
                 self._session.write(f"{slot}{i}", np.zeros_like(p))
-        self._steps = 0
+        self._steps, self._counters = 0, {k: int(new[k]) for k in self._counters}
 
     def close(self):
         """Free the BPU memory; also happens when the object is garbage collected."""

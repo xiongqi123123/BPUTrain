@@ -69,13 +69,12 @@ constexpr uint32_t kMark = 0xffffffff;  // starts with a NaN in f16 and f32
 
 struct Trainer {
   Model grad, update, predict, hold;
-  const std::vector<int64_t> offsets;  // where each parameter starts in the state, counted in f16
+  const std::vector<int64_t> offsets;  // where each tensor starts in the state, counted in f16
   const int cores;
-  // x, y, lr, and one of loss, done, out, held for each model; g0, g1, ... the gradients of each core;
+  // x, y, lr, and one of loss, done, out, held for each model; g0, g1, ..., t0, t1, ... what each core computes;
   // p0, p1, r0, r1, ... the two buffers of the state
   std::map<std::string, hbUCPSysMem> mem;
   std::map<std::string, int64_t> stride;  // of x, y, lr, loss, done, out, held: bytes from the part of one core to the next
-  int64_t piece = 0, total = 0;           // bytes of the state: updated by one core, all
   int cur = 0;
   Model *running = nullptr;  // submitted, but not yet waited for
 
@@ -100,14 +99,13 @@ struct Trainer {
       update.load(update_hbm);
       predict.load(predict_hbm);
       hold.load(hold_hbm);
-      piece = update.size("p"), total = piece * cores;
       for (auto n : {"x", "y", "loss"}) alloc_data(grad, n);
       alloc_data(predict, "out");
       alloc_data(hold, "held");
       alloc_data(update, "done");
       alloc_data(update, "lr");
       stride["lr"] = 0;  // the same for all
-      for (auto &n : hold.in) alloc(n, total);
+      for (auto &n : hold.in) alloc(n, hold.size(n));
       for (auto *m : {&grad, &update, &predict, &hold})
         for (int c = 0; c < cores; c++)
           for (auto &p : m->prop)
@@ -154,11 +152,12 @@ struct Trainer {
     if (&m == &hold) return part(n, 0);
     if (&m != &update) {
       int i = std::stoi(n.substr(1));
-      return n[0] == 'g' ? part("g" + std::to_string(c), offsets.at(i) * 2) : state('p', i);
+      return n[0] == 'g' || n[0] == 't' ? part(n[0] + std::to_string(c), offsets.at(i) * 2) : state(n[0], i);
     }
-    if (n.rfind("core", 0) == 0) return part("g" + n.substr(4), c * piece);
+    int64_t at = c * m.size(n);
+    if (n.find("core") == 1) return part(n[0] + n.substr(5), at);
     bool next = n.size() > 1;  // p_n
-    return part({n[0], char('0' + (next ? 1 - cur : cur))}, c * piece);
+    return part({n[0], char('0' + (next ? 1 - cur : cur))}, at);
   }
 
   void run(Model &m) {
@@ -260,9 +259,9 @@ extern "C" {
 const char *bt_error() { return g_error.c_str(); }
 
 Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-                 const int64_t *offsets, int params, int cores) {
+                 const int64_t *offsets, int tensors, int cores) {
   Trainer *t = nullptr;
-  guard([&] { t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + params}, cores); });
+  guard([&] { t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores); });
   return t;
 }
 

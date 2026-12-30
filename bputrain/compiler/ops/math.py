@@ -28,6 +28,11 @@ def mul(n, a, b):
     return hbir.mul(a, _second(n, b))
 
 
+@op("aten.div.Scalar")
+def div(x, number):
+    return hbir.mul(x, const(1 / number))
+
+
 @op("aten.neg.default")
 def neg(x):
     return hbir.neg(x)
@@ -39,8 +44,17 @@ def sum_all(x):  # over the batch in f32: f16 has steps of 1 above 1024
     return hbir.reduce_sum(rows, [0, 1])
 
 
+def _reduce(f, n, x, dims, keep):
+    rank = len(n.args[0].meta["val"].shape)
+    s = f(x, [(0, 3, 1, 2)[d] if rank == 4 else d % rank + 3 - rank for d in dims])
+    return s if keep else hbir.reshape(nchw(s), lift(n.meta["val"].shape))
+
+
 @op("aten.sum.dim_IntList", node=True)
 def sum_dims(n, x, dims, keep=False):
-    rank = len(n.args[0].meta["val"].shape)
-    s = hbir.reduce_sum(x, [(0, 3, 1, 2)[d] if rank == 4 else d % rank + 3 - rank for d in dims])
-    return s if keep else hbir.reshape(nchw(s), lift(n.meta["val"].shape))
+    return _reduce(hbir.reduce_sum, n, x, dims, keep)
+
+
+@op("aten.mean.dim", node=True)
+def mean_dims(n, x, dims, keep=False):  # nn.AdaptiveAvgPool2d(1) as well
+    return _reduce(hbir.reduce_mean, n, x, dims, keep)

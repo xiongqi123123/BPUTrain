@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.0-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.1-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -51,6 +51,7 @@ The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [m
 | --- | --- | --- |
 | [MNIST handwritten digits](examples/mnist/README.en.md) | 3-layer fully connected network | ✅ |
 | [CIFAR-10 image classification](examples/cnn/README.en.md) | small CNN with 3 convolutions | ✅ |
+| [ResNet-18 on CIFAR-10](examples/resnet/README.en.md) | ResNet-18, 11.17 million parameters | ✅ |
 
 ## Quick start
 
@@ -92,7 +93,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
 - `loss`, `optimizer`: see [Support](#support).
-- `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all.
+- `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all. `BatchNorm` normalizes the share of each core on its own, like multi-GPU training in PyTorch by default.
 - `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
 
@@ -103,7 +104,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` holds integer class labels; `lr` may change at every step |
 | `predict(x)` | Returns logits for any number of samples |
 | `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. The optimizer starts afresh after loading, e.g. momentum is 0 |
-| `state_dict()` | Returns the weights as numpy arrays |
+| `state_dict()` | Returns the weights and the running statistics of `BatchNorm` as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
 
 **`bt.prefetch(batches)`** yields what is in `batches` while the next item is prepared in the background, so the BPU does not wait for the CPU.
@@ -118,9 +119,9 @@ for x, y in bt.prefetch(batches):
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `MaxPool2d`, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | normalization, Transformers |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | other normalizations, Transformers |
 | Loss | `CrossEntropyLoss`, 2–100 classes | |
-| Optimizer | SGD (with or without momentum), Adam | AdamW |
+| Optimizer | SGD (with or without momentum and weight decay), Adam | AdamW |
 | Parallelism | all cores of one BPU | |
 
 An unsupported operator is reported by name before compilation starts.

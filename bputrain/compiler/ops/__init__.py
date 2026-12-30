@@ -26,7 +26,7 @@ __all__ = ["lift", "lower"]
 for _file in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{_file.name}")
 
-ONES, EXPAND, T, *SAME = (f"aten.{n}.default" for n in ("ones_like", "expand", "t", "detach", "lift_fresh_copy"))
+ONES, T, *SAME = (f"aten.{n}.default" for n in ("ones_like", "t", "detach", "lift_fresh_copy"))
 
 
 def lower(gm, values):
@@ -40,7 +40,7 @@ def lower(gm, values):
     g.eliminate_dead_code()
 
     calls = {str(n.target) for n in g.nodes if n.op not in ("placeholder", "get_attr", "output")}
-    if bad := sorted(calls - OPS.keys() - {ONES, EXPAND}):
+    if bad := sorted(calls - OPS.keys() - {ONES}):
         raise NotImplementedError(f"no BPU lowering for: {', '.join(bad)}")
     for n in g.nodes:
         name = str(n.target)

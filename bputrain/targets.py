@@ -2,21 +2,24 @@
 
 A training package is the directory written by bt.compile and read by bt.Trainer. In a step, every core first runs grad on
 its share of the batch, then update on its share of the parameters:
-  grad.hbm      x, y (one-hot), p*                        ->  loss, g* (both summed over the share)
-  update.hbm    lr, core* (gradients of core *), state    ->  state (names with _n appended), done (unused)
-  predict.hbm   x, p*                                     ->  out
+  grad.hbm      x, y (one-hot), p*                        ->  loss, g* (both summed over the share), t*
+  update.hbm    lr, gcore*, tcore* (of core *), state     ->  state (names with _n appended), done (unused)
+  predict.hbm   x, p*, b*                                 ->  out
   hold.hbm      every state and gradient array            ->  held (unused): run once, see Trainer in runtime.cc
-  init.npz      p*, r* before the first step
-  meta.json     format, target, cores, params (name and shape), offsets, slots, betas (Adam), x (shape), classes, loss_scale
-State, all f16: p weights, r what rounding has dropped from them so far, and one letter per slot of the optimizer, e.g. v for
-momentum. Each is one array with all parameters in a row, parameter i from offsets[i] on, and so are the gradients of a core:
-update.hbm works on a piece of these arrays and does not know the model. p<i> and g<i> are single parameters.
+  init.npz      p*, r*, b*, e* before the first step
+  meta.json     format, target, cores, params and stats (name and shape), counters (steps so far), offsets, slots,
+                betas (Adam), x (shape), classes, loss_scale
+State, all f16: p weights, r what rounding has dropped from them so far, one letter per slot of the optimizer, e.g. v for
+momentum, and for models with batch normalization b its running means and variances and e what rounding has dropped from b.
+Each is one array with all tensors in a row, tensor i from offsets[i] on, and so are g, the gradients of a core, and t, the
+means and variances of its share of the batch: update.hbm works on a piece of these arrays and does not know the model.
+p<i>, g<i>, b<i>, t<i> are single tensors; those of stats are numbered on after params.
 Tensors have 3 or 4 dimensions on the BPU: (512, 10) is (1, 512, 10) and a bias (10,) is (1, 1, 10).
 """
 
 from dataclasses import dataclass
 
-FORMAT = 4  # raise it when an older Trainer could not run a new package, or the other way round
+FORMAT = 5  # raise it when an older Trainer could not run a new package, or the other way round
 
 
 @dataclass(frozen=True)

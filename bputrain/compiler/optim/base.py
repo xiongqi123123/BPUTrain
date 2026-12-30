@@ -10,8 +10,9 @@ class Optimizer:
     scaled = True  # the step grows with the gradient, so a mean over the batch needs the factor 1 / batch
     betas = None  # for bias correction, which Trainer applies to lr
 
-    def direction(self, g, slots):
-        """g: gradient of the batch sum. Returns d, for w -= lr * d, and the new slots."""
+    def direction(self, g, slots, p, scale):
+        """g: gradient of the batch sum, which is 1 / scale times that of the loss. Returns d, for w -= lr * d or, if
+        scaled, lr * scale * d, and the new slots."""
         raise NotImplementedError
 
 
