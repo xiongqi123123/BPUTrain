@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../examples/resnet")
 from model import build as resnet
 
 STEPS = 40
-LR = {"SGD": 0.05, "Adam": 1e-3, "RMSprop": 1e-4}  # the first step of RMSprop is 1 / sqrt(1 - alpha) times that of Adam
+LR = {"SGD": 0.05, "Adam": 1e-3, "AdamW": 1e-3, "RMSprop": 1e-4}  # RMSprop starts with larger steps
 
 
 def mlp(*sizes, bias=True):
@@ -230,6 +230,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "scalar": (Scalar, (100,), 63, 5, 0.9),  # for one core
     "adam": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", {})),
     "adaml2": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", dict(weight_decay=0.01))),
+    "adamw": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("AdamW", dict(weight_decay=10.0))),
     "nesterov": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, nesterov=True, weight_decay=5e-3))),
     "rmsprop": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", {})),
     "rmsmom": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", dict(alpha=0.9, momentum=0.9, weight_decay=0.01))),
@@ -288,7 +289,8 @@ def check(name, out, jobs):
     pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
     bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(**args), example=(x[0], pick(0)), out=d, jobs=jobs, **more)
 
-    ref = dict(x=x.numpy().astype(np.float16) if x.is_floating_point() else x.numpy(), lr=lr, wd=args.get("weight_decay", 0.0))
+    wd = 0.0 if kind == "AdamW" else args.get("weight_decay", 0.0)  # what of it is in the gradient
+    ref = dict(x=x.numpy().astype(np.float16) if x.is_floating_point() else x.numpy(), lr=lr, wd=wd)
     ref |= {f"y{i}": v.numpy() for i, v in enumerate(y if isinstance(y, list) else [y])}
     ref |= {f"out{i}": v.detach().numpy() for i, v in enumerate(tree_leaves(model.eval()(x[0])))}
     model.train()

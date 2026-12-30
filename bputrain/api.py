@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from .runtime import Session
-from .targets import FORMAT, TARGETS
+from .targets import FORMATS, TARGETS
 
 
 def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
@@ -123,9 +123,9 @@ class Trainer:
     def __init__(self, path):
         with open(os.path.join(path, "meta.json")) as f:
             self.meta = json.load(f)
-        if self.meta.get("format", 1) != FORMAT:
-            raise RuntimeError(f"{path} has format {self.meta.get('format', 1)}, this bputrain reads {FORMAT}: "
-                               "compile it again")
+        if (found := self.meta.get("format", 1)) not in FORMATS:
+            raise RuntimeError(f"{path} has format {found}, this bputrain reads {FORMATS}: "
+                               f"{'compile it again' if found < FORMATS[0] else 'it needs a newer one'}")
         self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"],
                                 self.meta["classes"] or 0)
         with np.load(os.path.join(path, "init.npz")) as init:
@@ -146,11 +146,12 @@ class Trainer:
                     raise ValueError(f"y must hold integer class labels, got {v.dtype}")
             elif v.dtype.kind in "iu" and (v.min() < -2048 or v.max() > 2048):
                 raise ValueError("y has integers beyond 2048, which f16 cannot hold")
-        steps = self._steps + 1
+        steps, lr = self._steps + 1, [lr]
         if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
             b1, b2 = self.meta["betas"]
-            lr *= math.sqrt((1 - b2**steps) / (1 - b2)) / (1 - b1**steps)
-        loss = self._session.step(x, [np.ascontiguousarray(v, np.float32) for v in ys], [lr])
+            fix = math.sqrt((1 - b2**steps) / (1 - b2)) / (1 - b1**steps)
+            lr = [lr[0] * fix, 1 / fix]  # update.hbm takes the second one for AdamW only
+        loss = self._session.step(x, [np.ascontiguousarray(v, np.float32) for v in ys], lr)
         self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
         return loss * self.meta["scale"]
 

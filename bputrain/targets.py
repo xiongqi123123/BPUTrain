@@ -24,7 +24,9 @@ a 4-D parameter (O,C,h,w) are kept as (O,h,w,C), which is what the BPU works on;
 
 from dataclasses import dataclass
 
-FORMAT = 7  # raise it when an older Trainer could not run a new package, or the other way round
+# What Trainer reads. A package that an older Trainer could not run gets a new number, all others keep theirs.
+# 8: lr holds two numbers, for AdamW
+FORMATS = 7, 8
 
 
 @dataclass(frozen=True)

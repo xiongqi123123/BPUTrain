@@ -12,7 +12,7 @@ import os
 import numpy as np
 from hbdk4.compiler.ops import hbir
 
-from ..targets import FORMAT, TARGETS
+from ..targets import FORMATS, TARGETS
 from .build import build
 from .ops import lift, lower, nchw, nhwc, stored
 from .ops.base import const
@@ -109,9 +109,11 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
             return functools.reduce(hbir.add, [state.pop(0) for _ in each])
 
         state = list(state)
+        lr, *undo = [lr] if optimizer.numbers == 1 else [
+            hbir.slice(lr, begin=[0, 0, i], end=[1, 1, i + 1], step=[1, 1, 1]) for i in range(optimizer.numbers)]
         g, t = total(), total() if stats else None
         p, r, *slots = [state.pop(0) for _ in range(2 + len(optimizer.slots))]
-        d, slots = optimizer.direction(g, slots, p, scale)
+        d, slots = optimizer.direction(g, slots, p, scale, *undo)
         new = [*apply(p, r, d, lr, optimizer.factor(scale)), *slots]
         if stats:
             b, e = state
@@ -133,7 +135,7 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     for graph, inputs, outputs in (
         (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
-        (update, {"lr": [1, 1, 1], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds},
+        (update, {"lr": [1, 1, optimizer.numbers], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds},
          [k + "_n" for k in kinds] + ["done"]),
         (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
@@ -148,7 +150,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
             init[f"{kind}{i}"] = v.astype(np.float16)
             init[f"{rest}{i}"] = (v - init[f"{kind}{i}"]).astype(np.float16)
     np.savez(os.path.join(out, "init.npz"), **init)
-    meta = dict(format=FORMAT, target=TARGET, cores=cores, params=[[n, list(p.shape)] for n, p in params.items()],
+    meta = dict(format=FORMATS[optimizer.numbers - 1], target=TARGET, cores=cores,
+                params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,
                 slots=list(optimizer.slots), betas=optimizer.betas, **given, y=labels, outs=outs, scale=scale, **extra)
     with open(os.path.join(out, "meta.json"), "w") as f:

@@ -24,3 +24,17 @@ class Adam(Optimizer):
 
     def factor(self, scale):
         return 1.0  # m / s does not depend on the scale of the gradient
+
+
+@dataclass
+class AdamW(Adam):
+    """torch.optim.AdamW: w -= lr * weight_decay * w next to the step of Adam, not a part of the gradient."""
+
+    weight_decay: float = 0.01
+
+    numbers = 2
+
+    def direction(self, g, slots, p, scale, undo):
+        d, slots = Adam(self.betas).direction(g, slots, p, scale)
+        # in one sum with d, which changes from step to step: alone, so small a number would be lost in every one
+        return hbir.add(d, hbir.mul(p, hbir.mul(undo, const(self.weight_decay)))), slots

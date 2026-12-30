@@ -2,7 +2,7 @@
 
 from .api import Trainer, compile, prefetch
 
-__all__ = ["Adam", "RMSprop", "SGD", "Trainer", "compile", "prefetch"]
+__all__ = ["Adam", "AdamW", "RMSprop", "SGD", "Trainer", "compile", "prefetch"]
 
 
 def __getattr__(name):  # optimizers load on first use: they need hbdk4, which a board does not have

@@ -10,8 +10,9 @@ EPS = 2.0**-14  # smallest normal f16 number, for gradients summed over the batc
 class Optimizer:
     slots = ()  # one letter per f16 tensor kept for each parameter besides p and r; they start at zero
     betas = None  # for bias correction, which Trainer applies to lr
+    numbers = 1  # 2: direction also gets what undoes the bias correction of lr
 
-    def direction(self, g, slots, p, scale):
+    def direction(self, g, slots, p, scale, *undo):
         """g: gradient of the batch sum, which is 1 / scale times that of the loss. Returns d, for
         w -= lr * factor(scale) * d, and the new slots."""
         raise NotImplementedError

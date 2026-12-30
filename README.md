@@ -144,7 +144,7 @@ t.step(x, [target, weight], lr=0.01)
 | 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`（2–100 类）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
-| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam 和 RMSprop（可带权重衰减） | AdamW |
+| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减） | |
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。

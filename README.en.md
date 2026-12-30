@@ -144,7 +144,7 @@ t.step(x, [target, weight], lr=0.01)
 | Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
-| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam and RMSprop (with or without weight decay) | AdamW |
+| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay) | |
 | Parallelism | all cores of one BPU | |
 
 An unsupported operator is reported by name before compilation starts.
