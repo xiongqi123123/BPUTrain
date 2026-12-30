@@ -14,7 +14,8 @@ import time
 
 import numpy as np
 import torch
-from compile import BATCH, build
+from compile import BATCH
+from model import build
 from train import images, load_cifar10
 
 import bputrain as bt

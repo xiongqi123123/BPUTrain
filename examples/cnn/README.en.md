@@ -2,7 +2,7 @@
 
 # CIFAR-10 image classification
 
-Three 3×3 convolutions (32, 64 and 128 channels, each followed by ReLU and 2×2 max pooling) and two fully connected layers, 620,000 parameters in all. Batch 64, Adam, learning rate falling linearly from 0.001, images mirrored at random. Fifteen epochs from random weights reach about 80% test accuracy.
+Three 3×3 convolutions (32, 64 and 128 channels, each followed by ReLU and 2×2 max pooling) and two fully connected layers, 620,000 parameters in all. Batch 64, Adam, learning rate falling linearly from 0.001, images mirrored at random. Fifteen epochs from random weights reach about 80% test accuracy. The network is defined in [`model.py`](model.py).
 
 ```bash
 python3 compile.py cnn_train                              # x86 host: compile, 4 to 7 minutes

@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 import torch
-from compile import build
+from model import build
 from train import load_mnist
 
 import bputrain as bt

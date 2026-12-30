@@ -2,7 +2,7 @@
 
 # MNIST handwritten digits
 
-A 784-1024-1024-10 fully connected network, batch 512, SGD with momentum, learning rate 0.1. Five epochs from random weights reach about 97.7% test accuracy.
+A 784-1024-1024-10 fully connected network, batch 512, SGD with momentum, learning rate 0.1. Five epochs from random weights reach about 97.7% test accuracy. The network is defined in [`model.py`](model.py).
 
 ```bash
 python3 compile.py mnist_train       # x86 host: compile, about 2 minutes

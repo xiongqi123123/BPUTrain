@@ -3,14 +3,10 @@
 import sys
 
 import torch
+from model import build
 from torch import nn
 
 import bputrain as bt
-
-
-def build():
-    return nn.Sequential(nn.Linear(784, 1024), nn.ReLU(), nn.Linear(1024, 1024), nn.ReLU(), nn.Linear(1024, 10))
-
 
 if __name__ == "__main__":
     batch = (torch.zeros(512, 784), torch.zeros(512, dtype=torch.long))
