@@ -46,7 +46,7 @@ def const(v, dtype=np.float16):
     v = np.asarray(v, dtype)
     if (v == v.flat[0]).all():
         return v.reshape(-1)[:1].reshape(1, 1, 1)
-    return v.transpose(0, 2, 3, 1) if v.ndim == 4 else v.reshape(lift(v.shape))
+    return np.ascontiguousarray(v.transpose(0, 2, 3, 1)) if v.ndim == 4 else v.reshape(lift(v.shape))
 
 
 def nhwc(x):

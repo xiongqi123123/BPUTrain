@@ -20,6 +20,7 @@ channel = torch.arange(1.0, 7)[:, None, None] / 4  # another number for each of 
 # images as wide as they have channels: numbers that end up in the wrong dimension are no error there, but change the result
 square = lambda f: lambda x, y, u, v: f(x[..., :6], y[..., :6], channel)
 batch_norm = lambda size: lambda x, y, u, v: F.batch_norm(x * size, None, None, v[0, :6, 0], v[1, :6, 0], True)
+picture = torch.arange(384.0).view(1, 6, 8, 8) / 384
 compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5), and maybe ids (4,7), integers below 3072
 CASES = {
@@ -157,6 +158,7 @@ CASES = {
     "convolution 1-D": lambda x, y, u, v: F.conv1d(u, v[:, :12].tanh(), v[0, :4, 0], 2, 2, groups=2)[..., :3] + F.conv1d(
         v, weight=u[:, :, 1:4].tanh(), dilation=2, padding="same")[..., 1:4],
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
+    "constant of 4 dimensions": lambda x, y, u, v: x * picture + y,
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),
     "mse_loss": lambda x, y, u, v: F.mse_loss(u, v, reduction="sum"),
