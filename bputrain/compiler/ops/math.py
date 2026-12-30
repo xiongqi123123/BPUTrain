@@ -7,7 +7,8 @@ import torch
 from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
-from .base import axis, const, lift, nchw, nhwc, op
+from .base import axis, const, lift, nchw, nhwc, op, value
+from .lut import FAR, lut
 
 
 def _aligned(n, a):
@@ -44,15 +45,27 @@ def _elementwise(f, names, get=_number):
         op(f"aten.{name}", node=True)(lambda n, *_: f(*(get(n, a) for a in n.args)))
 
 
-for _name, _f in dict(add=hbir.add, sub=hbir.sub, mul=hbir.mul, div=_divide, eq=hbir.equal, ne=hbir.not_equal, gt=hbir.greater,
+for _name, _f in dict(add=hbir.add, sub=hbir.sub, div=_divide, eq=hbir.equal, ne=hbir.not_equal, gt=hbir.greater,
                       ge=hbir.greater_equal, lt=hbir.less, le=hbir.less_equal).items():
     _elementwise(_f, [f"{_name}.Tensor", f"{_name}.Scalar"])
+# hbir.sin and hbir.cos are for |x| up to 10: there they are off by 0.009, at 100 by 0.08
 for _name, _f in dict(maximum=hbir.max, minimum=hbir.min, clamp_min=hbir.max, clamp_max=hbir.min, neg=hbir.neg, exp=hbir.exp,
-                      sqrt=hbir.sqrt, reciprocal=hbir.reciprocal, atan=hbir.atan).items():
+                      sqrt=hbir.sqrt, rsqrt=hbir.rsqrt, reciprocal=hbir.reciprocal, atan=hbir.atan, abs=hbir.abs,
+                      sgn=hbir.sign, sign=hbir.sign, floor=hbir.floor, ceil=hbir.ceil, round=hbir.round, sin=hbir.sin,
+                      cos=hbir.cos).items():
     _elementwise(_f, [f"{_name}.default"])
 for _name in ("and", "or", "xor", "not"):  # of conditions
     _elementwise(getattr(hbir, f"logical_{_name}"), [f"logical_{_name}.default", f"bitwise_{_name}.Tensor",
                                                      f"bitwise_{_name}.default"], _condition)
+_elementwise(hbir.mul, ["mul.Scalar"])
+
+
+@op("aten.mul.Tensor", node=True)
+def multiply(n, *_):
+    for x, y in (n.args, n.args[::-1]):  # hbdk4 would turn x * sigmoid(x) into a swish on the CPU
+        if isinstance(y, torch.fx.Node) and str(y.target) == "aten.sigmoid.default" and y.args[0] is x:
+            return lut(torch.nn.functional.silu, value(x))
+    return hbir.mul(*(_number(n, a) for a in n.args))
 
 
 @op("aten.rsub.Scalar")
@@ -62,11 +75,45 @@ def rsub(x, number):
 
 @op("aten.pow.Tensor_Scalar")
 def power(x, e):
-    whole, half = divmod(abs(e), 1)
-    if half not in (0, 0.5) or not 0 < abs(e) <= 8:
-        raise NotImplementedError(f"x ** {e}: only multiples of 0.5 up to 8 are supported as exponents")
-    y = functools.reduce(hbir.mul, [x] * int(whole) + [hbir.sqrt(x)] * (half > 0))
+    rest = abs(e)
+    if not 0 < rest <= 8:
+        raise NotImplementedError(f"x ** {e}: only exponents up to 8 are supported, and not 0")
+    while rest < 1:
+        x, rest = hbir.sqrt(x), rest * 2
+    part = rest % 0.5  # a table for an exponent from 1 to 1.5: others are too steep, below 1 at 0, above at large x
+    factors = [lut(torch.pow, x, 1 + part, count=12)] if part else []
+    halves = round((rest - part) * 2) - 2 * len(factors)
+    y = functools.reduce(hbir.mul, [x] * (halves // 2) + [hbir.sqrt(x)] * (halves % 2) + factors)
     return y if e > 0 else hbir.reciprocal(y)
+
+
+def _log(x):
+    return torch.log(x.clamp(min=2.0**-14))  # the smallest normal f16 number: below, also for x <= 0, it is -9.7
+
+
+def _asinh(x):
+    return lut(torch.asinh, x, count=12)
+
+
+def _slope(x):  # x / sqrt(1 - x^2): asin(x) is its atan, atanh(x) its asinh. 1 - x is exact near 1
+    return hbir.mul(x, hbir.rsqrt(hbir.mul(hbir.sub(const(1), x), hbir.add(const(1), x))))
+
+
+def _log1p(x):  # exact near 0, where 1 + x would drop most of x; exp(x) may be infinite
+    x = hbir.min(x, const(FAR))
+    return hbir.mul(_asinh(hbir.mul(hbir.mul(x, const(0.5)), hbir.rsqrt(hbir.add(x, const(1))))), const(2))
+
+
+def _cosh(x):
+    return hbir.mul(hbir.add(hbir.exp(x), hbir.exp(hbir.neg(x))), const(0.5))
+
+
+for _name, _f in dict(
+        erf=lambda x: lut(torch.erf, x), log=lambda x: lut(_log, x, count=12), log1p=_log1p, cosh=_cosh, asinh=_asinh,
+        sinh=lambda x: hbir.mul(lut(torch.tanh, x), _cosh(x)), asin=lambda x: hbir.atan(_slope(x)),
+        acos=lambda x: hbir.sub(const(np.pi / 2), hbir.atan(_slope(x))), atanh=lambda x: _asinh(_slope(x)),
+        acosh=lambda x: hbir.mul(_asinh(hbir.sqrt(hbir.mul(hbir.sub(x, const(1)), const(0.5)))), const(2))).items():
+    op(f"aten.{_name}.default")(_f)
 
 
 @op("aten.clamp.default")

@@ -22,6 +22,7 @@ compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5)
     "sigmoid": lambda x, y, u, v: x.sigmoid() + y,
     "silu": lambda x, y, u, v: F.silu(x),
+    "swish": lambda x, y, u, v: x * x.sigmoid() + y.sigmoid() * y * 2 + x * y.sigmoid(),
     "silu 3-D": lambda x, y, u, v: F.silu(u),
     "arithmetic": lambda x, y, u, v: (x * 2 - y / 3 + 1) * (0.5 - y) - x.neg(),
     "divide": lambda x, y, u, v: u / (v * v + 1) + 1 / (u * u + 1) + (v * v + 1).reciprocal(),
@@ -40,6 +41,28 @@ CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and
     "sqrt": lambda x, y, u, v: torch.sqrt(u * u + 0.1),
     "exp": lambda x, y, u, v: torch.exp(u),
     "atan": lambda x, y, u, v: torch.atan(u * 3),
+    "tanh": lambda x, y, u, v: torch.tanh(u * 2) + torch.tanh(v) ** 2,
+    "gelu": lambda x, y, u, v: F.gelu(u * 2) + F.gelu(v, approximate="tanh") * 0.5,
+    "gelu 4-D": lambda x, y, u, v: F.gelu(x) * y,
+    "elu": lambda x, y, u, v: F.elu(u) + F.elu(v, 0.5) * 2,
+    "inplace": lambda x, y, u, v: F.elu(x * 2, inplace=True) + F.silu(y * 2, inplace=True) * F.celu(
+        y * 3, 0.5, inplace=True) + F.leaky_relu(y * 2, inplace=True) + F.hardtanh(x * 3, inplace=True),
+    "selu": lambda x, y, u, v: F.selu(u) + F.celu(v, 2.0),
+    "sigmoid of a view": lambda x, y, u, v: u.sigmoid().transpose(1, 2).reshape(4, 5, 24).transpose(1, 2) * v,
+    "mish": lambda x, y, u, v: F.mish(u * 3),
+    "leaky_relu": lambda x, y, u, v: F.leaky_relu(x) + F.leaky_relu(y, 0.2),
+    "relu6": lambda x, y, u, v: F.relu6(x * 4) + F.hardtanh(y) + F.hardtanh(x, -0.5, 2),
+    "hardswish": lambda x, y, u, v: F.hardswish(x * 2) + F.hardsigmoid(y * 2),
+    "log": lambda x, y, u, v: torch.log(u * u + 0.01) + torch.log1p(v.abs()) + torch.log1p(v * v * 0.01) * 50,
+    "erf": lambda x, y, u, v: torch.erf(u) * v,
+    "abs": lambda x, y, u, v: x.abs() * y + torch.rsqrt(y * y + 0.5) + x.sign() * y,
+    "round": lambda x, y, u, v: (u * 3).round() * v + v.floor() * u + (v * 2).ceil(),
+    "sin": lambda x, y, u, v: torch.sin(u * 2) + torch.cos(v),
+    "sinh": lambda x, y, u, v: torch.sinh(u) + torch.cosh(v * 0.5) + torch.asinh(u * v),
+    "asin": lambda x, y, u, v: torch.asin(u * 0.2) - torch.acos(v * 0.2) + torch.atanh(v * 0.2) + torch.acosh(u * u + 1.1),
+    "any power": lambda x, y, u, v: (u * u + 0.1) ** 1.7 + (v * v + 0.1) ** -0.3 + (v * v + 0.1) ** 0.1,
+    "high power": lambda x, y, u, v: (u * u * 0.3 + 0.5) ** 5.7 * 0.01 + (v * v * 0.1 + 0.5) ** -5.3 * 0.1 + (
+        u * u * 0.1 + 0.5) ** 7.9,
     "5-D sum": lambda x, y, u, v: (x.view(4, 2, 3, 8, 8) * y[:2, :3]).sum(1) + x.view(4, 2, 3, 8, 8).mean(1) * y[:, 3:],
     "5-D sum of a cube": lambda x, y, u, v: x.view(4, 6, 4, 4, 4).sum(1).flatten(1) * y[:, :4, :4, :4].flatten(1),
     "minimum": lambda x, y, u, v: torch.minimum(u, v) * 2 + torch.max(u, v * 0.5),
@@ -89,6 +112,7 @@ def check(name):
     from bputrain.targets import TARGETS
 
     f, build = CASES[name], sys.modules["bputrain.compiler.build"]
+    torch.set_num_threads(1)  # many of these run at once
     torch.manual_seed(0)
     xs = [torch.randn(4, 6, 8, 8).mul(4).round() / 4 for _ in "xy"] + [torch.randn(4, 24, 5).half().float() for _ in "uv"]
     w = torch.randn(f(*xs).shape).half().float()

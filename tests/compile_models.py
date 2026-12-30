@@ -105,6 +105,19 @@ class Functions(nn.Module):  # elementwise functions and conditions, as in the l
             (c >= a).float() * nn.functional.silu(d)], -1))
 
 
+class Activations(nn.Module):  # each for some of the features
+    ALL = (nn.Tanh(), nn.GELU(), nn.GELU("tanh"), nn.ELU(), nn.SELU(), nn.Mish(), nn.LeakyReLU(), nn.ReLU6(), nn.Hardtanh(),
+           nn.Hardswish(), nn.Hardsigmoid(), torch.erf, torch.asinh, lambda x: x * x.sigmoid(),
+           lambda x: torch.log(x * x + 0.1), lambda x: (x * x + 0.1) ** 0.7)
+
+    def __init__(self):
+        super().__init__()
+        self.inp, self.out = nn.Linear(100, 512), nn.Linear(512, 5, bias=False)
+
+    def forward(self, x):
+        return self.out(torch.cat([f(v) for f, v in zip(self.ALL, self.inp(x).split(32, -1))], -1))
+
+
 class Shapes(nn.Module):  # what moves elements around, also in 5 dimensions
     def __init__(self):
         super().__init__()
@@ -150,6 +163,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     # at LR the smallest change grows until step 40: 0.1% of noise on the first weights moves the loss of PyTorch by 0.08
     "csp": (Csp, (3, 16, 16), 64, 10, ("SGD", dict(momentum=0.9, lr=0.01))),
     "functions": (Functions, (100,), 64, 5, 0.9),
+    "activations": (Activations, (100,), 64, 5, 0.9),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "tiny": (lambda: resnet((16,), 1), (3, 16, 16), 64, 10, 0.9),  # as many channels as samples per core: broke hbdk4 once
 }
@@ -201,6 +215,11 @@ def check(name, out, jobs):
     print(f"OK {name}: torch loss {losses[0]:.4f} -> {losses[-1]:.4f}")
 
 
+class Power(nn.Linear):
+    def forward(self, x):
+        return super().forward(x) ** 12
+
+
 class Noise(nn.Linear):
     def forward(self, x):
         return super().forward(x + torch.randn_like(x))
@@ -219,7 +238,7 @@ def reject():
     else:
         raise AssertionError("nesterov without momentum was accepted")
     for want, model, loss, x in (
-        ("gelu", nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 4)), ce, x),
+        ("prelu", nn.Sequential(nn.Linear(16, 16), nn.PReLU(), nn.Linear(16, 4)), ce, x),
         ("2 or 4 dimensions", nn.Sequential(nn.Unflatten(1, (2, 2, 2, 2)), nn.BatchNorm3d(2), nn.Flatten(),
                                             nn.Linear(16, 4)), ce, x),
         ("convolution", nn.Sequential(nn.Conv1d(2, 4, 3), nn.Flatten(), nn.Linear(24, 4)), ce, x.reshape(8, 2, 8)),
@@ -227,6 +246,8 @@ def reject():
          x.reshape(8, 1, 4, 4)),
         ("ceil_mode", nn.Sequential(nn.MaxPool2d(3, 1, ceil_mode=True), nn.Flatten(), nn.Linear(4, 4)), ce,
          x.reshape(8, 1, 4, 4)),
+        ("x ** 12", Power(16, 4), ce, x),
+        ("elu.default with (1000000.0", nn.Sequential(nn.Linear(16, 4), nn.ELU(1e6)), ce, x),
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
         ("0.weight", frozen, ce, x),

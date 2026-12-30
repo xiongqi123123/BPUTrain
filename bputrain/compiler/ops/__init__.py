@@ -14,6 +14,7 @@ An operator that is not registered is an error, never a silent CPU fallback; so 
 
 import copy
 import importlib
+import inspect
 import pkgutil
 
 import torch
@@ -64,10 +65,10 @@ def lower(gm, values):
             v = FILLED[name](n.meta["val"].shape)
         elif n in fixed:
             v = n.target(*map_arg(n.args, lambda a: a.meta["bpu"]), **n.kwargs)
-        elif n.kwargs.keys() - IGNORED:
-            raise NotImplementedError(f"no BPU lowering for: {n.format_node()}")
         else:
             f, node = OPS[name]
-            args = map_arg(n.args, value)
-            v = f(n, *args) if node else f(*args)
+            args, kwargs = map_arg(n.args, value), {k: v for k, v in n.kwargs.items() if k not in IGNORED}
+            if kwargs.keys() - inspect.signature(f).parameters.keys():
+                raise NotImplementedError(f"no BPU lowering for: {n.format_node()}")
+            v = f(n, *args, **kwargs) if node else f(*args, **kwargs)
         n.meta["bpu"] = v

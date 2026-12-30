@@ -119,7 +119,9 @@ for x, y in bt.prefetch(batches):
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`MaxPool2d`、全局平均池化、`ReLU`、`SiLU`、`Sigmoid`、最近邻 `Upsample`（整数倍）、`Flatten`、拼接、切分和切片、四则运算（如残差连接），以及 `exp`、`sqrt`、`min`/`max`、`where` 等逐元素运算 | 其他归一化、Transformer |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Flatten`、拼接、切分和切片 | 其他归一化、Transformer |
+| 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid` 等 | |
+| 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`，2–100 类 | |
 | 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam 和 RMSprop（可带权重衰减） | AdamW |
 | 并行 | 一块 BPU 的所有核 | |

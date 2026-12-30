@@ -119,7 +119,9 @@ for x, y in bt.prefetch(batches):
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, `ReLU`, `SiLU`, `Sigmoid`, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing, arithmetic (e.g. residual connections), and elementwise functions such as `exp`, `sqrt`, `min`/`max` and `where` | other normalizations, Transformers |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Flatten`, concatenation, splitting and slicing | other normalizations, Transformers |
+| Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid` and others | |
+| Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss`, 2–100 classes | |
 | Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam and RMSprop (with or without weight decay) | AdamW |
 | Parallelism | all cores of one BPU | |

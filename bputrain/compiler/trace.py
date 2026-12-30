@@ -2,13 +2,32 @@
 
 import torch
 from torch import nn
-from torch.func import functional_call, functionalize, grad_and_value
+from torch.func import functional_call, functionalize, grad_and_value, vjp
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.subgraph_rewriter import replace_pattern_with_filters
 from torch.nn.modules.batchnorm import _BatchNorm
 
 
+# whose gradients make_fx records as several operators; record makes one of them again
+WHOLE = {torch.ops.aten.silu_backward.default: nn.functional.silu, torch.ops.aten.mish_backward.default: nn.functional.mish}
+
+
+def _expand(f, *args):
+    gm = make_fx(functionalize(f, remove="mutations"))(*args)  # no operator that writes into its input
+    gm.graph.eliminate_dead_code()
+    return gm
+
+
 def record(f, *args):
-    return make_fx(functionalize(f, remove="mutations"))(*args)  # no operator that writes into its input
+    gm = _expand(f, *args)
+    for whole, forward in WHOLE.items():
+        one = torch.fx.Graph()
+        one.output(one.call_function(whole, (one.placeholder("grad"), one.placeholder("x"))))
+        parts = _expand(lambda grad, x: vjp(forward, x)[1](grad)[0], torch.ones(1), torch.ones(1))
+        for match in replace_pattern_with_filters(gm, parts, one):
+            for n in match.replacements:
+                n.meta = dict(n.args[0].meta)
+    return gm
 
 
 def norms(model):
