@@ -106,6 +106,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` is an array or a list of arrays, as in `example`; `lr` may change at every step |
 | `predict(x)` | Returns what the model returns in `eval()` mode, an array or a list of arrays, for any number of samples |
 | `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. The optimizer starts afresh after loading, e.g. momentum is 0 |
+| `save(path, resume=True)` | Also saves momentum, the number of steps and the seed of random numbers: after `load(path)`, training goes on bit for bit as if it had not stopped. Only for the same training package, not for PyTorch |
 | `state_dict()` | Returns the weights and the running statistics of `BatchNorm` as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
 
@@ -150,7 +151,7 @@ t.step(x, [target, weight], lr=0.01)
 An unsupported operator is reported by name before compilation starts.
 
 - Of what a model changes by itself in training, only the statistics of BatchNorm are kept.
-- What `Dropout` drops depends on the seed in `Trainer(path, seed=0)` and the number of steps since the weights were loaded, so every training with the same seed gives the same result. For another one, or to go on from saved weights, change `seed`.
+- What `Dropout` drops depends on the seed in `Trainer(path, seed=0)` and the number of steps since the weights were loaded, so every training with the same seed gives the same result. For another one, or to go on from weights alone, change `seed`.
 - If `x` in `example` is `int32` or `int64`, it holds ids for `Embedding`, and `step` and `predict` take integers as well. Apart from looking them up, ids can only be compared with integers, as in a padding mask `x == 0`.
 
 The inputs of `BatchNorm` and `InstanceNorm` must stay within 4095 of their mean, or the results are wrong. Ordinary training does not get there.

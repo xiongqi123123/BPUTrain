@@ -28,6 +28,8 @@ import numpy as np
 from .runtime import Session
 from .targets import FORMATS, TARGETS
 
+SAME = "format", "params", "stats", "slots", "betas", "scale"  # of meta.json, for training to go on with a saved state
+
 
 def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
@@ -140,7 +142,7 @@ class Trainer:
                                f"{'compile it again' if found < FORMATS[0] else 'it needs a newer one'}")
         self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"],
                                 self.meta["classes"] or 0, self.meta.get("noise", ()))
-        self._seed = seed
+        self._seed = int(seed)
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
                 self._session.write(k, init[k])
@@ -236,12 +238,31 @@ class Trainer:
         """Name, shape and the two letters in targets.py of all that is trained or tracked."""
         return [(*t, "p", "r") for t in self.meta["params"]] + [(*t, "b", "e") for t in self.meta["stats"]]
 
-    def save(self, path):
-        np.savez(path, **self.state_dict())
+    def save(self, path, resume=False):
+        """The weights, as state_dict(), or with resume all that load() needs for this package to go on exactly from here."""
+        if not resume:
+            return np.savez(path, **self.state_dict())
+        about = {k: self.meta[k] for k in SAME} | {"steps": self._steps, "seed": self._seed, "counters": self._counters}
+        np.savez(path, resume=json.dumps(about), **{k: self._session.read(k, s) for k, s in self._arrays().items()})
+
+    def _arrays(self):
+        """Name, see targets.py, and shape of all tensors of the training state."""
+        return {f"{k}{i}": shape for i, (_, shape, *kinds) in enumerate(self._tensors())
+                for k in (*kinds, *(self.meta["slots"] if kinds[0] == "p" else ()))}
 
     def load(self, path):
+        """What save() wrote. After weights the optimizer starts from zero."""
         with np.load(path) as f:
-            new = {k: f[k].astype(np.float32) for k in f.files}
+            new = {k: f[k] for k in f.files}
+        if "resume" in new and new["resume"].dtype.kind == "U":
+            about = json.loads(str(new["resume"]))
+            if other := [k for k in SAME if about[k] != self.meta[k]]:
+                raise ValueError(f"{path} is from the training of another package: {', '.join(other)} differ")
+            for k in self._arrays():
+                self._session.write(k, new[k])
+            self._steps, self._seed, self._counters = about["steps"], about["seed"], about["counters"]
+            return
+        new = {k: v.astype(np.float32) for k, v in new.items()}
         want = {name: tuple(shape) for name, shape, *_ in self._tensors()} | {k: () for k in self._counters}
         if {k: v.shape for k, v in new.items()} != want:
             raise ValueError(f"{path} does not match this model: expected {want}")

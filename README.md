@@ -106,6 +106,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `step(x, y, lr)` | 训练一步，返回更新前的 loss。`y` 和 `example` 里的一样，是一个数组或一组数组，`lr` 每步都可以改 |
 | `predict(x)` | 返回模型在 `eval()` 模式下的输出，一个数组或一组数组，样本数不限 |
 | `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后优化器从头开始，如动量归零 |
+| `save(path, resume=True)` | 连同动量、步数和随机数种子一起保存，`load(path)` 后接着训练，结果和没有中断逐位相同。只能用于同一个训练包，不能给 PyTorch 用 |
 | `state_dict()` | 以 numpy 数组返回权重和 `BatchNorm` 的滑动统计量 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
 
@@ -150,7 +151,7 @@ t.step(x, [target, weight], lr=0.01)
 用到不支持的算子时，编译前就会报错并指出是哪个。
 
 - 模型在训练中自己改的状态，只有 BatchNorm 的统计量会保留。
-- `Dropout` 的随机数由 `Trainer(path, seed=0)` 的种子和加载权重后的第几步决定，同一种子每次训练结果相同。要每次不同，或者加载权重接着训练，就换一个 `seed`。
+- `Dropout` 的随机数由 `Trainer(path, seed=0)` 的种子和加载权重后的第几步决定，同一种子每次训练结果相同。要每次不同，或者只加载权重接着训练，就换一个 `seed`。
 - `example` 的 `x` 是 `int32` 或 `int64` 时，`x` 就是 `Embedding` 的编号，`step` 和 `predict` 也传整数。编号除了查表，只能和整数比较，例如填充掩码 `x == 0`。
 
 `BatchNorm` 和 `InstanceNorm` 的输入减去均值后，绝对值不能超过 4095，否则结果会算错。正常训练到不了这么大。

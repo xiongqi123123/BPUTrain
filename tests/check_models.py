@@ -12,6 +12,7 @@ in any way.
 """
 
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -34,6 +35,17 @@ def raises(f, *a, **k):
     except (ValueError, RuntimeError):
         return True
     return False
+
+
+def go_on(d, state, out):
+    """Steps 5 to 9 after what is in the file state."""
+    t, ref = bt.Trainer(d, seed=5), np.load(os.path.join(d, "ref.npz"))
+    t.load(state)
+    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"]))]
+    for i in range(5, 10):
+        i %= len(ref["x"])
+        t.step(ref["x"][i], ys[0][i] if t.meta["single"]["y"] else [v[i] for v in ys], lr=float(ref["lr"]))
+    t.save(out, resume=True)
 
 
 def check(d):
@@ -102,7 +114,20 @@ def check(d):
     strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
     if "ids" in t.meta:
         strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
-    t.close()  # tasks of two trainers at once may be too many for the BPU
+    with tempfile.TemporaryDirectory() as tmp:  # 5 steps, and 5 more in a new process, must be the same as 10
+        mid, end, new = (os.path.join(tmp, f) for f in ("mid.npz", "end.npz", "new.npz"))
+        for i in range(10):
+            if i == 5:
+                t.save(mid, resume=True)
+            t.step(x[i % len(x)], y(i % len(x)), lr=lr)
+        t.save(end, resume=True)
+        with np.load(mid) as f:
+            np.savez(new, **{**f, "resume": str(f["resume"]).replace('"scale": ', '"scale": 1')})
+        strict = strict and raises(t.load, new)
+        t.close()  # tasks of two trainers at once may be too many for the BPU
+        subprocess.run([sys.executable, __file__, "-", d, mid, new], check=True)
+        with np.load(end) as a, np.load(new) as b:
+            exact = a.files == b.files and all(np.array_equal(a[k], b[k]) for k in a.files)
     if "noise" in t.meta:  # the seed and the steps since the weights were loaded decide what is random, nothing else
         runs = []
         for seed, before in (0, 0), (0, 0), (0, 2), (1, 0):
@@ -121,11 +146,14 @@ def check(d):
         same = same and equal == [True, True, False]
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
-    ok = ok and same and ahead and strict and still and off < 0.003
-    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, bad input rejected {strict})", flush=True)
+    ok = ok and same and ahead and exact and strict and still and off < 0.003
+    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, resumed {exact}, "
+          f"bad input rejected {strict})", flush=True)
     return ok
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "-":  # see check
+        sys.exit(go_on(*sys.argv[2:]))
     ok = [check(d) for d in sys.argv[1:]]
     sys.exit(not all(ok))
