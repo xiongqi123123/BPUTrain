@@ -17,7 +17,7 @@ Without `hbdk4-compiler`, download the compiled `resnet_train-rdk-s600.tar.gz` f
 | | 15 epochs (11715 steps) | Per step | Accuracy after 15 epochs | CPU used |
 | --- | --- | --- | --- | --- |
 | CPU: RDK S600, 18 cores | about 3.2 hours (estimated) | 995 ms | – | 14.5 cores |
-| **BPU: RDK S600, 4 BPU cores** | **155 s** | **13.2 ms** | 92.33% | 0.4 cores |
+| **BPU: RDK S600, 4 BPU cores** | **157 s** | **13.4 ms** | 92.27% | 0.4 cores |
 | GPU: one NVIDIA A800 80GB | 101.7 s | 8.7 ms | 92.24% | 1.1 cores |
 
 One run each, with the same initial weights and the same batches; for the CPU only the time per step was measured, its total is an estimate. The CPU and GPU run PyTorch in f32. Times include batch preparation, but not the test after each epoch.

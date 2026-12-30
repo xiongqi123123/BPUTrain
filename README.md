@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.16-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.17-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -152,7 +152,7 @@ t.step(x, [target, weight], lr=0.01)
 - 模型在训练中自己改的状态，只有 BatchNorm 的统计量会保留。
 - `example` 的 `x` 是 `int32` 或 `int64` 时，`x` 就是 `Embedding` 的编号，`step` 和 `predict` 也传整数。编号除了查表，只能和整数比较，例如填充掩码 `x == 0`。
 
-已知问题：`BatchNorm` 和 `InstanceNorm` 的输入减去均值后，绝对值超过 255 时会算错，正在修复。正常训练一般到不了这么大。
+`BatchNorm` 和 `InstanceNorm` 的输入减去均值后，绝对值不能超过 4095，否则结果会算错。正常训练到不了这么大。
 
 ## 工作原理
 

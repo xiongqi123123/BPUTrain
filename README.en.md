@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.16-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.17-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -152,7 +152,7 @@ An unsupported operator is reported by name before compilation starts.
 - Of what a model changes by itself in training, only the statistics of BatchNorm are kept.
 - If `x` in `example` is `int32` or `int64`, it holds ids for `Embedding`, and `step` and `predict` take integers as well. Apart from looking them up, ids can only be compared with integers, as in a padding mask `x == 0`.
 
-Known issue: `BatchNorm` and `InstanceNorm` are wrong for inputs further than 255 from their mean; a fix is on the way. Ordinary training hardly gets there.
+The inputs of `BatchNorm` and `InstanceNorm` must stay within 4095 of their mean, or the results are wrong. Ordinary training does not get there.
 
 ## How it works
 
