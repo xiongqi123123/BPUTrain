@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.11-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.12-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -147,6 +147,8 @@ t.step(x, [target, weight], lr=0.01)
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。
+
+已知问题：`BatchNorm` 的输入减去均值后，绝对值超过 255 时会算错，正在修复。正常训练一般到不了这么大。
 
 ## 工作原理
 
