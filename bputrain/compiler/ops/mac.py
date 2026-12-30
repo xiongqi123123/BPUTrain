@@ -55,6 +55,14 @@ def int8(x, factor):
                         output_type=ir.IntegerType.get_signed(8))
 
 
+def halves(x, factor, dim):
+    """int8, and along dim what that dropped as int8 again, 254 times as large."""
+    x = hbir.mul(x, factor)
+    q = int8(x, const(1.0))
+    kept = qnt.dequantize(q, np.float32([1 / 127]), np.int64([0]), output_type=ir.F16Type.get())
+    return hbir.concat([q, int8(hbir.sub(x, kept), const(254.0))], dim)
+
+
 def after(x, d):
     """x, int8 or f16 as d, but not before d is there: max(x, lowest), the lowest number made from d. hbdk4 works ahead:
     what it can already spread out of x, it does, and writes it to memory until d comes."""

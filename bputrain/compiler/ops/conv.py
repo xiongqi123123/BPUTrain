@@ -6,8 +6,8 @@ import numpy as np
 from hbdk4.compiler.ops import hbir
 
 from ...targets import TARGETS
-from .base import lift, op, transpose
-from .mac import WIDEST, after, floor, int8, mac, product, quantized, relative, times
+from .base import const, lift, op, transpose
+from .mac import WIDEST, after, floor, halves, int8, mac, product, quantized, relative, times
 from .window import forward, pair, weave, windows
 
 # mac takes time per image and weight on top of that per pixel. 16 images of 4 x 4 pixels, 512 channels in and out, 3 x 3:
@@ -63,6 +63,26 @@ def convolution(n, x, w, bias, stride, padding, dilation, transposed, _, groups)
     return y if bias is None else hbir.add(y, hbir.reshape(bias, [1, 1, 1, w.type.shape[0]]))
 
 
+def averaged(n):
+    """Whether every way from the convolution of this convolution_backward to the loss goes through a mean over all pixels, so
+    that dL/dy is about as large at each of them. Weights of the pixels in front of the mean may still make it uneven."""
+    def reach(nodes, step):
+        seen = set()
+        while nodes:
+            if (m := nodes.pop()) not in seen:
+                seen.add(m)
+                nodes += step(m)
+        return seen
+
+    def mean(m):
+        return str(m.target) == "aten.mean.dim" and m.args[0].meta["val"].dim() == 4 and {d % 4 for d in m.args[1] or ()} >= {2, 3}
+
+    loss = [*n.graph.nodes][-1].args[0][0]
+    forward = reach([loss], lambda m: m.all_input_nodes)
+    same = [m for m in n.args[1].users if m in forward and m.args[:2] == n.args[1:3]]
+    return bool(same) and loss not in reach(same, lambda m: [u for u in m.users if u in forward and not mean(u)])
+
+
 @op("aten.convolution_backward.default", node=True)
 def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed, _, groups, mask):
     window = image, _, stride, padding, dilation = _window(n, x, w, stride, padding, dilation, transposed)
@@ -70,15 +90,28 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
     k, pixels, dx = kernel[0] * kernel[1], size[0] * size[1], None
     (qx, tx), (qw, tw) = quantized(n.args[1]), quantized(n.args[2])
     peak = hbir.reduce_max(hbir.abs(d), [1, 2])  # of every image and channel; both products scale d with it
+    # Most of d may be far smaller than its peak, and of one sign: the background, for a detector. One int8 makes 0 of that,
+    # but it adds up, in w and in the bias of the layer before, until the variance of some channels runs away. In tiny images
+    # there is little to add up
+    fine = 1 + (pixels > TINY)  # times int8
+    # dL/dx takes more time than dL/dw, and one int8 is enough if d comes from a mean. Its sum over the pixels was off by up
+    # to 11% of that of |dL/dx| in the last layers of a detector, by 0.1% there with a mean before the loss, and by 0.2% in
+    # ResNet-18
+    twice = fine > 1 and not averaged(n)
     if mask[0]:  # a convolution of d, with zeros between its pixels if the stride is not 1, and the kernel turned around
         part, most = relative(tw)
         top = floor(hbir.reduce_max(hbir.mul(peak, part), [3]))
-        q, out = int8(d, hbir.mul(part, hbir.reciprocal(top))), o // groups
+        factor, top, out = hbir.mul(part, hbir.reciprocal(top)), times(top, most), o // groups
+        q = halves(d, factor, 0) if twice else int8(d, factor)
+        if twice:
+            top = hbir.concat([top, hbir.mul(top, const(1 / 254))], 3)
         for dim in (2, 1):
             q = weave([q] + [None] * (stride[dim - 1] - 1), dim, np.int8)
         wt = hbir.reshape(transpose(hbir.reshape(qw, [groups, out, k, c]), [0, 3, 2, 1]), [groups * c, *kernel, out])
         first = [p - e * (s - 1) for p, e, s in zip(padding, dilation, kernel)]
-        dx = _conv((q, times(top, most)), (wt, None), first, image, (1, 1), dilation, groups, turned=True)
+        dx = _conv((q, top), (wt, None), first, image, (1, 1), dilation, groups, turned=True)
+        if twice:
+            dx = hbir.reshape(hbir.reduce_sum(hbir.reshape(dx, [2, b, image[0] * image[1], groups * c]), [0]), x.type.shape)
 
     # every pixel of the window against every output channel, a few images per product, then the sum over these parts;
     # the parts take turns if the windows of all images are too large
@@ -87,7 +120,8 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
     part, most = relative(tx)
     part = hbir.reshape(part, [parts, images, 1, 1])
     top = floor(hbir.reduce_max(hbir.mul(hbir.reshape(peak, [parts, images, 1, o]), part), [1]))
-    dt = int8(d, hbir.reshape(hbir.mul(part, hbir.reciprocal(top)), [b, 1, 1, o]))
+    factor = hbir.reshape(hbir.mul(part, hbir.reciprocal(top)), [b, 1, 1, o])
+    dt = halves(d, factor, 3) if fine > 1 else int8(d, factor)
     top = hbir.reshape(times(top, most), [parts, 1, 1, o])
     spread = b * pixels * k * groups * c
     turns = min(t for t in range(1, parts + 1) if parts % t == 0 and (t == parts or spread // t <= 2 * ROOM))
@@ -108,11 +142,19 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         if groups > 1:
             q = transpose(hbir.reshape(q, [many * row, k, groups, c]), [0, 2, 1, 3])
         q = hbir.reshape(transpose(hbir.reshape(q, [many, row, groups * k * c])), [many * groups, k * c, row])
-        dn = hbir.reshape(transpose(hbir.reshape(dn, [many, row, o])), [many * groups, o // groups, row])
+        dn = transpose(hbir.reshape(dn, [many, row, fine * o]))
+        if groups > 1 and fine > 1:
+            dn = transpose(hbir.reshape(dn, [many, fine, groups, o // groups * row]), [0, 2, 1, 3])
+        dn = hbir.reshape(dn, [many * groups, fine * o // groups, row])
         if cut > 1:
             tn = hbir.concat([hbir.reshape(tn, [parts, 1, o])] * cut, 1)
-        g = product((dn, hbir.reshape(tn, [many * groups, o // groups, 1])), (q, None))
-        return hbir.reduce_sum(hbir.reshape(g, [many, o, k * c]), [0])
+        tn = hbir.reshape(tn, [many * groups, o // groups, 1])
+        if fine > 1:
+            tn = hbir.concat([tn, hbir.mul(tn, const(1 / 254))], 1)
+        g = product((dn, tn), (q, None))
+        if groups > 1 and fine > 1:
+            g = transpose(hbir.reshape(g, [many, groups, fine, o // groups * k * c]), [0, 2, 1, 3])
+        return hbir.reduce_sum(hbir.reshape(g, [many * fine, o, k * c]), [0])
 
     dw = hbir.reshape(functools.reduce(hbir.add, map(share, range(turns))), w.type.shape)
     db = hbir.reshape(hbir.reduce_sum(hbir.reduce_sum(d, [1, 2]), [0]), lift([o])) if mask[2] else None

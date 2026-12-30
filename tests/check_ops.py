@@ -21,6 +21,13 @@ channel = torch.arange(1.0, 7)[:, None, None] / 4  # another number for each of 
 square = lambda f: lambda x, y, u, v: f(x[..., :6], y[..., :6], channel)
 batch_norm = lambda size: lambda x, y, u, v: F.batch_norm(x * size, None, None, v[0, :6, 0], v[1, :6, 0], True)
 picture = torch.arange(384.0).view(1, 6, 8, 8) / 384
+# x with a large mean, and dL/dy with a sum of exactly 0 for each image and channel
+uneven = lambda f: lambda x, y, u, v: (lambda a, b, c, _: 2 * a - b - c)(*f(1 + (x > 0) * 0.5, v.tanh()).chunk(4, 3))
+faint = torch.zeros(16, 36, 40)
+faint[:, 9, 7] = 1
+faint -= torch.arange(16.0)[:, None, None] / 5000
+after = lambda f: lambda x, y, u, v: f(
+    F.conv2d(x + 0.5 * y, v.flatten()[:108].view(2, 6, 3, 3) * 0.1, padding=1).tanh(), u.flatten()[:384].view(3, 128))
 compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5), and maybe ids (4,7), integers below 3072
 CASES = {
@@ -164,6 +171,23 @@ CASES = {
     "convolution, padding left and right": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), padding=(0, 1)),
     "convolution, padding left": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), stride=(1, 2), padding=(0, 1)),
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
+    "convolution, x > 0": uneven(lambda x, v: F.conv2d(x, v.view(16, 6, 5, 1))),
+    "convolution, x > 0, groups": uneven(lambda x, v: F.conv2d(x, v.view(30, 2, 2, 4), None, (2, 1), 3, (1, 2), 3)),
+    "convolution, x > 0, large": uneven(lambda x, v: F.conv2d(
+        F.interpolate(x, scale_factor=17), v.flatten()[:450].view(3, 6, 5, 5), padding=2)),
+    # dL/dy is 1 at one place, and at all others less than int8 can tell from 0, of another size for each channel. The sum of
+    # dL/dx is what the bias of a layer before gets
+    "convolution, faint dL/dy": lambda x, y, u, v: F.conv2d(
+        F.interpolate(1 + (x > 0) * 0.1, scale_factor=5) + u[0, :6, :1, None], v.view(16, 6, 5, 1)) * faint,
+    "convolution, faint dL/dy, stride": lambda x, y, u, v: F.conv2d(
+        F.interpolate(1 + (x > 0) * 0.1, scale_factor=10) + u[0, :6, :1, None], v.flatten()[:432].view(16, 3, 3, 3), None,
+        (2, 2), 0, 1, 2)[..., :36, :36] * faint[..., :36],
+    # one int8 for dL/dx after a mean, see averaged in ops/conv.py, and two after all others
+    "mean of a convolution": after(lambda y, w: y.mean((2, 3))),
+    "mean of a convolution, as pooling": after(lambda y, w: F.adaptive_avg_pool2d(y, 1)),
+    "convolution, linear": after(lambda y, w: F.linear(y.flatten(1), w)),
+    "convolution, squeeze and excitation": after(lambda y, w: y * y.mean((2, 3), keepdim=True).sigmoid()),
+    "convolution, largest pixel": after(lambda y, w: F.adaptive_max_pool2d(y, 1)),
     "constant of 4 dimensions": lambda x, y, u, v: x * picture + y,
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),
@@ -188,6 +212,7 @@ def check(name):
     from bputrain.compiler.ops import lift, lower
     from bputrain.compiler.dropout import draws
     from bputrain.compiler.ops.base import nchw, nhwc
+    from bputrain.compiler.ops.conv import averaged
     from bputrain.compiler.trace import record
     from bputrain.targets import TARGETS
 
@@ -203,7 +228,9 @@ def check(name):
         return [value, *grads]
 
     used = [i for i, r in enumerate(backward(xs, w, *ids)) if r.abs().max() > 0]  # the others would be constants
-    graph = record(lambda *v: [backward(*v)[i] for i in used], xs, w, *ids)
+    graph = record(lambda *v: (lambda all: [all[i] for i in used])(backward(*v)), xs, w, *ids)
+    if {averaged(n) for n in graph.graph.nodes if "convolution_backward" in str(n.target)} - {name.startswith("mean of")}:
+        raise AssertionError("int8 numbers for dL/dx")
     inputs, converted, parts = {f"i{i}": x for i, x in enumerate([*xs, w, *ids])}, [], draws(graph)
     if parts:
         inputs["noise"] = torch.randint(-2**15, 2**15, (1, 1, sum(n for n, _ in parts)), dtype=torch.int16)
