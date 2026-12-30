@@ -14,7 +14,7 @@ def _over(reduce, x, *_):
 
 def _args(n, x, *channels):
     """The number of values per channel, and vectors with one number per channel in a shape that broadcasts to x."""
-    if len(n.args[0].meta["val"].shape) == 3:
+    if len(n.args[0].meta["val"].shape) not in (2, 4):
         raise NotImplementedError(f"{n.target}: only inputs of 2 or 4 dimensions are supported")
     shape = [1] * (len(x.type.shape) - 1) + [x.type.shape[-1]]
     return math.prod(x.type.shape[:-1]), *(v if v is None else hbir.reshape(v, shape) for v in channels)

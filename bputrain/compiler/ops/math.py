@@ -103,7 +103,7 @@ def sum_all(x):  # over the batch in f32: f16 has steps of 1 above 1024
 
 def _reduce(f, n, x, dims, keep):
     s = f(x, [axis(d, len(n.args[0].meta["val"].shape)) for d in dims])
-    return s if keep else hbir.reshape(nchw(s), lift(n.meta["val"].shape))
+    return s if keep else nhwc(hbir.reshape(nchw(s), lift(n.meta["val"].shape)))
 
 
 @op("aten.sum.dim_IntList", node=True)

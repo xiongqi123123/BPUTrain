@@ -220,6 +220,8 @@ def reject():
         raise AssertionError("nesterov without momentum was accepted")
     for want, model, loss, x in (
         ("gelu", nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 4)), ce, x),
+        ("2 or 4 dimensions", nn.Sequential(nn.Unflatten(1, (2, 2, 2, 2)), nn.BatchNorm3d(2), nn.Flatten(),
+                                            nn.Linear(16, 4)), ce, x),
         ("convolution", nn.Sequential(nn.Conv1d(2, 4, 3), nn.Flatten(), nn.Linear(24, 4)), ce, x.reshape(8, 2, 8)),
         ("transposed", nn.Sequential(nn.ConvTranspose2d(1, 1, 1), nn.Flatten(), nn.Linear(16, 4)), ce,
          x.reshape(8, 1, 4, 4)),

@@ -40,6 +40,8 @@ CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and
     "sqrt": lambda x, y, u, v: torch.sqrt(u * u + 0.1),
     "exp": lambda x, y, u, v: torch.exp(u),
     "atan": lambda x, y, u, v: torch.atan(u * 3),
+    "5-D sum": lambda x, y, u, v: (x.view(4, 2, 3, 8, 8) * y[:2, :3]).sum(1) + x.view(4, 2, 3, 8, 8).mean(1) * y[:, 3:],
+    "5-D sum of a cube": lambda x, y, u, v: x.view(4, 6, 4, 4, 4).sum(1).flatten(1) * y[:, :4, :4, :4].flatten(1),
     "minimum": lambda x, y, u, v: torch.minimum(u, v) * 2 + torch.max(u, v * 0.5),
     "clamp": lambda x, y, u, v: u.clamp(min=0) + v.clamp(-1, 0.5) + u.clamp(max=0.3) * 2,
     "where": lambda x, y, u, v: torch.where((u > 0) & (v < 0.5) | (u < -1), u * v, v) + (u >= v) * u,
