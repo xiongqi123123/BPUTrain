@@ -69,6 +69,7 @@ CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and
     "max pool": lambda x, y, u, v: F.max_pool2d(x, 2) ** 2,
     "max pool 3": lambda x, y, u, v: F.max_pool2d(x, 3, 2, 1) * y[..., ::2, ::2],
     "max pool 5": lambda x, y, u, v: F.max_pool2d(x, 5, 1, 2) * y,
+    "max pool 5x3": lambda x, y, u, v: F.max_pool2d(x, (5, 3), (1, 2), (2, 1)) * y[..., :4],
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "log_softmax": lambda x, y, u, v: F.log_softmax(u * 2, -1),
 }
