@@ -54,12 +54,12 @@ class Session:
         return out
 
     def read(self, name, shape):
-        a = np.empty(shape, F16)
+        a = np.empty([shape[i] for i in (0, 2, 3, 1)] if len(shape) == 4 else shape, F16)
         self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 0))
-        return a
+        return a.transpose(0, 3, 1, 2) if a.ndim == 4 else a
 
     def write(self, name, value):
-        a = np.ascontiguousarray(value, F16)
+        a = np.ascontiguousarray(value.transpose(0, 2, 3, 1) if value.ndim == 4 else value, F16)
         self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 1))
 
     def close(self):

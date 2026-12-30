@@ -56,6 +56,13 @@ def int8(x, factor):
                         output_type=ir.IntegerType.get_signed(8))
 
 
+def after(x, d):
+    """x, int8 as d, but not before d is there: max(x, -128), the -128 made from d. hbdk4 works ahead: what it can already
+    spread out of x, it does, and writes it to memory until d comes."""
+    end = [d.type.shape[0] if d.type.shape[0] == x.type.shape[0] else 1, 1, 1, 1]
+    return hbir.max(x, hbir.min(hbir.slice(d, begin=[0] * 4, end=end, step=[1] * 4), np.full([1] * 4, -128, np.int8)))
+
+
 def mac(x, w, stride=1, dilation=1, groups=1):
     """x (N,H,W,C) * w (O,1,kw,C/groups), int8 -> (N,H,W',O) in f16, as if the 127 of quantize were 1."""
     (n, h, width, _), (o, _, kw, c) = x.type.shape, w.type.shape

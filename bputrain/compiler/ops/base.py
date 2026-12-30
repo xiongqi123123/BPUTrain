@@ -27,6 +27,11 @@ def lift(shape):
     return [1] * (3 - len(shape)) + list(shape)
 
 
+def stored(shape):
+    """The shape of a parameter on the BPU, where 4-D ones are kept in the order of the operators: a kernel is (O,h,w,C)."""
+    return [shape[i] for i in (0, 2, 3, 1)] if len(shape) == 4 else lift(shape)
+
+
 def axis(dim, rank):
     """Where the operators here have dimension dim of a PyTorch tensor with this many dimensions."""
     return (0, 3, 1, 2)[dim] if rank == 4 else dim % rank + max(3 - rank, 0)

@@ -84,6 +84,7 @@ def check(name):
 
     from bputrain import compiler
     from bputrain.compiler.ops import lift, lower
+    from bputrain.compiler.ops.base import nchw, nhwc
     from bputrain.compiler.trace import record
     from bputrain.targets import TARGETS
 
@@ -109,7 +110,7 @@ def check(name):
 
     build.compile = stop
     try:
-        build.build(lambda *v: tuple(lower(graph, v)), {k: lift(x.shape) for k, x in inputs.items()},
+        build.build(lambda *v: tuple(map(nchw, lower(graph, map(nhwc, v)))), {k: lift(x.shape) for k, x in inputs.items()},
                     [f"o{i}" for i in used], "", TARGETS[compiler.TARGET], 1)
     except Converted:
         pass

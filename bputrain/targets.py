@@ -14,12 +14,13 @@ momentum, and for models with batch normalization b its running means and varian
 Each is one array with all tensors in a row, tensor i from offsets[i] on, and so are g, the gradients of a core, and t, the
 means and variances of its share of the batch: update.hbm works on a piece of these arrays and does not know the model.
 p<i>, g<i>, b<i>, t<i> are single tensors; those of stats are numbered on after params.
-Tensors have 3 or 4 dimensions on the BPU: (512, 10) is (1, 512, 10) and a bias (10,) is (1, 1, 10).
+Tensors have 3 or 4 dimensions on the BPU: (512, 10) is (1, 512, 10) and a bias (10,) is (1, 1, 10). State and gradients of
+a 4-D parameter (O,C,h,w) are kept as (O,h,w,C), which is what the BPU works on; init.npz has PyTorch's order.
 """
 
 from dataclasses import dataclass
 
-FORMAT = 5  # raise it when an older Trainer could not run a new package, or the other way round
+FORMAT = 6  # raise it when an older Trainer could not run a new package, or the other way round
 
 
 @dataclass(frozen=True)

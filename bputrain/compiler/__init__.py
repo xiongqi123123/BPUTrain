@@ -15,7 +15,7 @@ from torch import nn
 
 from ..targets import FORMAT, TARGETS
 from .build import build
-from .ops import lift, lower
+from .ops import lift, lower, nhwc, stored
 from .ops.base import const
 from .ops.norm import variance
 from .optim import Optimizer, apply, carry
@@ -53,7 +53,7 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
     scale = 1 / batch[0] if reduction == "mean" else 1.0
     offsets, piece = layout([p.shape for p in params.values()], cores)
     more, small = layout([s.shape for s in stats.values()], cores)
-    weights = {f"p{i}": lift(p.shape) for i, p in enumerate(params.values())}
+    weights = {f"p{i}": stored(p.shape) for i, p in enumerate(params.values())}
     running = {f"b{i}": lift(s.shape) for i, s in enumerate(stats.values(), len(params))}
     kinds, each = {k: piece for k in ("p", "r", *optimizer.slots)}, range(cores)
     if stats:
@@ -61,7 +61,7 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
     momentum = next((m.momentum for m in keep.values()), None)
 
     def grad(x, y, *p):
-        loss, *rest = lower(bwd, [*p, x, y])
+        loss, *rest = lower(bwd, [*p, nhwc(x), y])
         batch = rest[len(params):]
         for i, name in enumerate(keep):  # mean, 1 / sqrt(variance + eps)
             batch[2 * i + 1] = variance(batch[2 * i + 1], keep[name].eps, counts[name])
@@ -83,7 +83,7 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
         return *new, hbir.abs(lr)
 
     def predict(x, *state):
-        return tuple(lower(fwd, [*state, x]))
+        return tuple(lower(fwd, [*state, nhwc(x)]))
 
     def hold(*arrays):
         return (hbir.concat([hbir.slice(a, begin=[0, 0, 0], end=[1, 1, ALIGN], step=[1, 1, 1]) for a in arrays], 1),)

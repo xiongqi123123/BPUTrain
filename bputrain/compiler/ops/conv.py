@@ -1,17 +1,18 @@
 """2-D convolution. x is (N,H,W,C), w (O,kh,kw,C/groups), d = dL/dy."""
 
-import functools
-
 import numpy as np
 from hbdk4.compiler.ops import hbir
 
 from ...targets import TARGETS
 from .base import lift, op, transpose
-from .mac import WIDEST, floor, int8, mac, product, quantized, relative, times
+from .mac import WIDEST, after, floor, int8, mac, product, quantized, relative, times
 from .window import forward, pair, shifted, weave
 
 ROW = 4096  # dL/dw: pixels per product. Shorter: more partial sums in memory, and hbdk4 fails on some shapes
-FIT = min(t.l2m for t in TARGETS.values()) * 2**20  # dL/dw: bytes to work on at once, more would leave L2 and come back
+# dL/dw: the windows, kh * kw times as large as x, could be ready long before d. If they do not fit into L2 until then, next
+# to the result in f16, they go to DDR and back, 25 ns per KB each way, so they wait for d. Small ones fill the gaps of other
+# work and should not: with half of L2 as the limit, 1.2 MB do not wait (a CNN would take 5% longer), 3.5 MB do (13% less)
+ROOM = min(t.l2m for t in TARGETS.values()) * 2**20 // 2
 
 
 def _conv(x, w, first, size, stride, dilation, groups):
@@ -67,33 +68,21 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         wt = hbir.reshape(wt, [groups * c, *kernel, out])
         dx = _conv((q, times(top, most)), (wt, None), first, image, (1, 1), dilation, groups)
 
-    # every pixel of the window against every output channel, a few images per product, then the sum over these parts;
-    # the parts take turns if the windows of all images are too large
+    # every pixel of the window against every output channel, a few images per product, then the sum over these parts
     images = max(i for i in range(1, b + 1) if b % i == 0 and (i == 1 or i * pixels <= ROW))
     parts, row = b // images, images * pixels
     part, most = relative(tx)
     part = hbir.reshape(part, [parts, images, 1, 1])
     top = floor(hbir.reduce_max(hbir.mul(hbir.reshape(peak, [parts, images, 1, o]), part), [1]))
     dt = int8(d, hbir.reshape(hbir.mul(part, hbir.reciprocal(top)), [b, 1, 1, o]))
-    top = times(hbir.reshape(top, [parts, o, 1]), most)
-    turns = min(t for t in range(1, parts + 1) if parts % t == 0 and (t == parts or b // t * pixels * k * groups * c <= FIT))
-    parts //= turns
-
-    def share(turn):
-        def cut(v):
-            n, *rest = v.type.shape
-            n //= turns
-            return hbir.slice(v, begin=[turn * n] + [0] * len(rest), end=[turn * n + n, *rest], step=[1] * (len(rest) + 1))
-
-        dn, tn, xn = (cut(v) if turns > 1 else v for v in (dt, top, qx))
-        dn = hbir.reshape(transpose(hbir.reshape(dn, [parts, row, o])), [parts * groups, o // groups, row])
-        q = hbir.concat(shifted(xn, *forward(*window), stride), 3)
-        if groups > 1:
-            q = transpose(hbir.reshape(q, [parts * row, k, groups, c]), [0, 2, 1, 3])
-        q = hbir.reshape(transpose(hbir.reshape(q, [parts, row, groups * k * c])), [parts * groups, k * c, row])
-        g = product((dn, hbir.reshape(tn, [parts * groups, o // groups, 1])), (q, None))
-        return hbir.reduce_sum(hbir.reshape(g, [parts, o, k * c]), [0])
-
-    dw = hbir.reshape(functools.reduce(hbir.add, map(share, range(turns))), w.type.shape)
+    if b * pixels * k * groups * c + 2 * o * k * c > ROOM:
+        qx = after(qx, dt)
+    q = hbir.concat(shifted(qx, *forward(*window), stride), 3)
+    if groups > 1:
+        q = transpose(hbir.reshape(q, [parts * row, k, groups, c]), [0, 2, 1, 3])
+    q = hbir.reshape(transpose(hbir.reshape(q, [parts, row, groups * k * c])), [parts * groups, k * c, row])
+    dt = hbir.reshape(transpose(hbir.reshape(dt, [parts, row, o])), [parts * groups, o // groups, row])
+    g = product((dt, hbir.reshape(times(hbir.reshape(top, [parts, o, 1]), most), [parts * groups, o // groups, 1])), (q, None))
+    dw = hbir.reshape(hbir.reduce_sum(hbir.reshape(g, [parts, o, k * c]), [0]), w.type.shape)
     db = hbir.reshape(hbir.reduce_sum(hbir.reduce_sum(d, [1, 2]), [0]), lift([o])) if mask[2] else None
     return dx, dw, db
