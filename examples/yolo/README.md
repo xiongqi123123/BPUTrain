@@ -6,7 +6,7 @@
 
 ```bash
 pip install pillow                           # x86 主机和板子都要：读图片
-python3 compile.py yolo_train $(nproc)       # x86 主机：编译，48 线程约 1 小时 45 分钟
+python3 compile.py yolo_train $(nproc)       # x86 主机：编译，64 线程约 2 小时
 python3 train.py yolo_train voc              # 板子：训练，权重存为 yolo.npz
 ```
 
@@ -25,7 +25,7 @@ python3 train.py yolo_train voc              # 板子：训练，权重存为 yo
 | | 100 轮（103400 步） | 每步 | 100 轮后 mAP50 | 占用 CPU |
 | --- | --- | --- | --- | --- |
 | CPU：RDK S600，18 核 | 约 14.5 小时（预估） | 505 毫秒 | – | 14.2 核 |
-| **BPU：RDK S600，4 核** | **38 分钟（按每步用时算）** | **22.0 毫秒** | 49.7% | 4.3 核 |
+| **BPU：RDK S600，4 核** | **32 分钟（按每步用时算）** | **18.7 毫秒** | 49.7% | 5.0 核 |
 | GPU：一张 NVIDIA A800 80GB | 41 分钟（按每步用时算） | 23.9 毫秒 | 55.0% | 3.8 核 |
 
 初始权重和数据顺序相同，各训练一次；CPU 只测了每步用时，总时间是预估的。CPU 和 GPU 用 PyTorch f32。时间包含取 batch 和处理图片，不含每 10 轮一次的测试。这个网络和 batch 都很小，A800 约有一半时间空闲，所以这个对比不能推广到大网络或大 batch。

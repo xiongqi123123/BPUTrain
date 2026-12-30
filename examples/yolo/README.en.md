@@ -6,7 +6,7 @@ A detector of the size of YOLOv5n with 1.79 million parameters: a CSP backbone, 
 
 ```bash
 pip install pillow                           # x86 host and board: to read the images
-python3 compile.py yolo_train $(nproc)       # x86 host: compile, about 1 hour 45 minutes with 48 threads
+python3 compile.py yolo_train $(nproc)       # x86 host: compile, about 2 hours with 64 threads
 python3 train.py yolo_train voc              # board: train, weights are saved as yolo.npz
 ```
 
@@ -25,7 +25,7 @@ The forward pass, the loss, the backward pass and the update all run on the BPU;
 | | 100 epochs (103400 steps) | Per step | mAP50 after 100 epochs | CPU used |
 | --- | --- | --- | --- | --- |
 | CPU: RDK S600, 18 cores | about 14.5 hours (estimated) | 505 ms | – | 14.2 cores |
-| **BPU: RDK S600, 4 cores** | **38 min (from the time per step)** | **22.0 ms** | 49.7% | 4.3 cores |
+| **BPU: RDK S600, 4 cores** | **32 min (from the time per step)** | **18.7 ms** | 49.7% | 5.0 cores |
 | GPU: one NVIDIA A800 80GB | 41 min (from the time per step) | 23.9 ms | 55.0% | 3.8 cores |
 
 Same initial weights and order of the data, one training each; on the CPU only the time per step was measured, the total is an estimate. CPU and GPU use PyTorch in f32. Times cover batch preparation, not the test after every 10 epochs. The network and the batch are small and the A800 is idle about half of the time, so this comparison says nothing about large networks or batches.
