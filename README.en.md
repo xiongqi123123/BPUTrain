@@ -52,6 +52,7 @@ The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [m
 | [MNIST handwritten digits](examples/mnist/README.en.md) | 3-layer fully connected network | ✅ |
 | [CIFAR-10 image classification](examples/cnn/README.en.md) | small CNN with 3 convolutions | ✅ |
 | [ResNet-18 on CIFAR-10](examples/resnet/README.en.md) | ResNet-18, 11.17 million parameters | ✅ |
+| [Object detection on VOC](examples/yolo/README.en.md) | A detector of the size of YOLOv5n, 1.79 million parameters | ✅ |
 
 ## Quick start
 

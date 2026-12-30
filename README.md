@@ -52,6 +52,7 @@ loss = t.step(x, y, lr=0.1)
 | [MNIST 手写数字](examples/mnist) | 3 层全连接网络 | ✅ |
 | [CIFAR-10 图像分类](examples/cnn) | 3 层卷积的小型 CNN | ✅ |
 | [CIFAR-10 上的 ResNet-18](examples/resnet) | ResNet-18，1117 万参数 | ✅ |
+| [VOC 上的目标检测](examples/yolo) | YOLOv5n 大小的检测网络，179 万参数 | ✅ |
 
 ## 快速开始
 
