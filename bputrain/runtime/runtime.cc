@@ -64,6 +64,8 @@ struct Model {
 };
 
 constexpr int64_t kAlign = 256;  // bytes, of what starts inside a buffer
+// A task can fail and still report success, so its result (loss, done, out or held) must overwrite this mark.
+constexpr uint32_t kMark = 0xffffffff;  // starts with a NaN in f16 and f32
 
 struct Trainer {
   Model grad, update, predict, hold;
@@ -75,6 +77,7 @@ struct Trainer {
   std::map<std::string, int64_t> stride;  // of x, y, lr, loss, done, out, held: bytes from the part of one core to the next
   int64_t piece = 0, total = 0;           // bytes of the state: updated by one core, all
   int cur = 0;
+  Model *running = nullptr;  // submitted, but not yet waited for
 
   void alloc(const std::string &name, int64_t size) {
     auto &m = mem[name];
@@ -123,6 +126,8 @@ struct Trainer {
   ~Trainer() { release(); }
 
   void release() {
+    if (running)
+      for (auto t : running->last) hbUCPWaitTaskDone(t, 0);
     for (auto *m : {&grad, &update, &predict, &hold}) {
       for (auto t : m->last) hbUCPReleaseTask(t);
       m->last.clear();
@@ -157,6 +162,12 @@ struct Trainer {
   }
 
   void run(Model &m) {
+    submit(m);
+    wait();
+  }
+
+  void submit(Model &m) {
+    wait();
     auto &tensors = m.tensors[cur];
     if (tensors.empty()) {
       tensors.resize(cores);
@@ -167,10 +178,8 @@ struct Trainer {
     }
     std::vector<hbUCPTaskHandle_t> tasks;
     int32_t code = 0;
-    // a task can fail and still report success, so its result (loss, done, out or held) must overwrite this mark
-    constexpr uint32_t mark = 0xffffffff;  // starts with a NaN in f16 and f32
-    const auto &result = *std::find_if(m.out.begin(), m.out.end(), [&](const std::string &n) { return stride.count(n); });
-    write(result, [&](__fp16 *d, int) { std::memcpy(d, &mark, m.size(result) < 4 ? 2 : 4); });
+    const auto &result = this->result(m);
+    write(result, [&](__fp16 *d, int) { std::memcpy(d, &kMark, m.size(result) < 4 ? 2 : 4); });
     for (int c = 0; c < cores && !code; c++) {
       hbUCPTaskHandle_t task = nullptr;
       hbUCPSchedParam p;
@@ -185,13 +194,32 @@ struct Trainer {
     // every step costs up to 4 ms, so tasks are kept until the next ones hold them. This also uses the time to wait.
     for (auto t : m.last) hbUCPReleaseTask(t);
     m.last = tasks;
-    for (auto t : tasks)
+    running = &m;
+    if (code) {
+      try { wait(); } catch (...) {}
+      check(code, "submitting a BPU task");
+    }
+  }
+
+  // The state changes here, once the update is known to have worked: call this before using it.
+  void wait() {
+    if (!running) return;
+    Model &m = *running;
+    running = nullptr;
+    int32_t code = 0;
+    for (auto t : m.last)
       if (int32_t e = hbUCPWaitTaskDone(t, 0)) code = e;
     check(code, "BPU task");
+    const auto &result = this->result(m);
     read(result, [&](const void *d, int c) {
-      if (!std::memcmp(d, &mark, m.size(result) < 4 ? 2 : 4))
+      if (!std::memcmp(d, &kMark, m.size(result) < 4 ? 2 : 4))
         throw std::runtime_error("the BPU task for " + result + " failed on core " + std::to_string(c));
     });
+    if (&m == &update) cur ^= 1;
+  }
+
+  const std::string &result(const Model &m) const {
+    return *std::find_if(m.out.begin(), m.out.end(), [&](const std::string &n) { return stride.count(n); });
   }
 
   // fill(first f16 number of a core's part, core)
@@ -240,7 +268,8 @@ Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predi
 
 void bt_close(Trainer *t) { delete t; }
 
-// one training step on x (batch, features...) and class indices y (batch); *loss is the batch sum
+// One training step on x (batch, features...) and class indices y (batch); *loss is the batch sum. The update still runs
+// when this returns, so the BPU works while the caller prepares the next batch; if it fails, the next call says so.
 int bt_step(Trainer *t, const float *x, const int64_t *y, float lr, float *loss) {
   return guard([&] {
     const auto &s = t->grad.prop.at("y").validShape;
@@ -252,10 +281,9 @@ int bt_step(Trainer *t, const float *x, const int64_t *y, float lr, float *loss)
       std::memset(d, 0, share * classes * 2);
       for (int64_t i = 0; i < share; i++) d[i * classes + y[c * share + i]] = 1;
     });
-    t->write("lr", [&](__fp16 *d, int) { *d = lr; });
     t->run(t->grad);
-    t->run(t->update);
-    t->cur ^= 1;
+    t->write("lr", [&](__fp16 *d, int) { *d = lr; });
+    t->submit(t->update);
     *loss = 0;
     t->read("loss", [&](const void *l, int) { *loss += *static_cast<const float *>(l); });
   });
@@ -275,6 +303,7 @@ int bt_predict(Trainer *t, const float *x, float *out) {
 // copy parameter i of one kind of state (f16) from or to BPU memory
 int bt_state(Trainer *t, char kind, int i, void *data, int64_t size, int write) {
   return guard([&] {
+    t->wait();
     auto m = t->state(kind, i);
     if (size > static_cast<int64_t>(m.memSize))
       throw std::runtime_error("state of " + std::to_string(size) + " bytes is too large");

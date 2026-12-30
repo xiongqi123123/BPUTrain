@@ -11,16 +11,48 @@ from hbdk4.compiler.ops import hbir, qnt
 from hbdk4.compiler.ops.common import create_array_attr as array
 from hbdk4.compiler.ops.common import create_attr, get_loc_or_create_from_frames, get_value_or_create_const
 
-from .base import const, transpose
+from .base import const, transpose, value
 
 WIDEST = 5
 
 
 def quantize(x):
     """f16 (B,M,K) -> int8, and for every row the largest |value|, which became 127."""
-    top = hbir.max(hbir.reduce_max(hbir.abs(x), [-1]), const(2.0**-14))
-    return qnt.quantize(hbir.mul(x, hbir.reciprocal(top)), np.float32([1 / 127]), np.int64([0]),
-                        output_type=ir.IntegerType.get_signed(8)), top
+    top = floor(hbir.reduce_max(hbir.abs(x), [-1]))
+    return int8(x, hbir.reciprocal(top)), top
+
+
+def quantized(n):
+    """quantize of an fx node, one scale for each of its rows or, if it is 4-D, images. Forward and backward share it:
+    where backward needs the columns instead, the scales go into the other side of the product, see relative."""
+    if "int8" not in n.meta:
+        x = value(n)
+        shape = x.type.shape
+        q, top = quantize(hbir.reshape(x, [1, shape[0], int(np.prod(shape[1:]))]) if len(shape) == 4 else x)
+        n.meta["int8"] = hbir.reshape(q, shape) if len(shape) == 4 else q, top
+    return n.meta["int8"]
+
+
+def relative(top):
+    """Scales (1,M,1) as a part <= 1, to multiply the other side with, and one number for the result."""
+    most = hbir.reduce_max(top, [1])
+    return times(top, hbir.reciprocal(most)), most
+
+
+def times(top, number):
+    """Scales * one number. Along any other dimension than the last, hbdk4 may crash with "invalid layout blocks"."""
+    shape = top.type.shape
+    return hbir.reshape(hbir.mul(hbir.reshape(top, [1, 1, int(np.prod(shape))]), number), shape)
+
+
+def floor(top):
+    return hbir.max(top, const(2.0**-14))
+
+
+def int8(x, factor):
+    """x * factor, from -1 to 1 -> -127 to 127"""
+    return qnt.quantize(hbir.mul(x, factor), np.float32([1 / 127]), np.int64([0]),
+                        output_type=ir.IntegerType.get_signed(8))
 
 
 def mac(x, w, stride=1, dilation=1, groups=1):
@@ -35,15 +67,11 @@ def mac(x, w, stride=1, dilation=1, groups=1):
 
 
 def product(a, bt):
-    """a (B,M,K) @ bt (B,N,K)^T in f16, both from quantize."""
+    """a (B,M,K) @ bt (B,N,K)^T in f16, both from quantize, or bt without scales."""
     (a, ta), (b, tb) = a, bt
     (g, m, k), n = a.type.shape, b.type.shape[1]
     if g > 1:
         a = transpose(a, [1, 0, 2])
     y = mac(hbir.reshape(a, [1, 1, m, g * k]), hbir.reshape(b, [g * n, 1, 1, k]), groups=g)
-    y = transpose(hbir.reshape(y, [m, g, n]), [1, 0, 2]) if g > 1 else hbir.reshape(y, [1, m, n])
-    return hbir.mul(hbir.mul(y, ta), transpose(tb))
-
-
-def matmul(a, bt):
-    return product(quantize(a), quantize(bt))
+    y = hbir.mul(transpose(hbir.reshape(y, [m, g, n]), [1, 0, 2]) if g > 1 else hbir.reshape(y, [1, m, n]), ta)
+    return y if tb is None else hbir.mul(y, transpose(tb))

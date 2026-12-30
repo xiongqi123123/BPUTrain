@@ -3,18 +3,20 @@
 from hbdk4.compiler.ops import hbir
 
 from .base import op, transpose, value
-from .mac import matmul
-
-
-def _transposed(n):  # Linear multiplies by t(weight): take the weight instead of transposing it twice
-    return value(n.args[0]) if str(n.target) == "aten.t.default" else transpose(value(n))
+from .mac import product, quantize, quantized, relative, times
 
 
 @op("aten.mm.default", node=True)
 def mm(n, a, b):
-    return matmul(a, _transposed(n.args[1]))
+    a, b = n.args[-2:]
+    if str(b.target) == "aten.t.default":  # Linear multiplies by t(weight)
+        return product(quantized(a), quantized(b.args[0]))
+    b, top = quantized(b)
+    part, most = relative(top)
+    a, top = quantize(hbir.mul(value(a), transpose(part)))
+    return product((a, times(top, most)), (transpose(b), None))
 
 
 @op("aten.addmm.default", node=True)
 def addmm(n, bias, a, b):
-    return hbir.add(matmul(a, _transposed(n.args[2])), bias)
+    return hbir.add(mm(n, a, b), bias)
