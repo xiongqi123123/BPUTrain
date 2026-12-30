@@ -64,6 +64,12 @@ def convolution(n, x, w, bias, stride, padding, dilation, transposed, _, groups)
     return y if bias is None else hbir.add(y, hbir.reshape(bias, [1, 1, 1, w.type.shape[0]]))
 
 
+def _both(x):
+    """The first half of x plus the second. The same as reduce_sum, which takes longer."""
+    n, *rest = x.type.shape
+    return hbir.add(*(hbir.slice(x, [i, *[0] * len(rest)], [i + n // 2, *rest], [1] * (1 + len(rest))) for i in (0, n // 2)))
+
+
 def averaged(n):
     """Whether every way from the convolution of this convolution_backward to the loss goes through a mean over all pixels, so
     that dL/dy is about as large at each of them. Weights of the pixels in front of the mean may still make it uneven."""
@@ -111,8 +117,8 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         wt = hbir.reshape(transpose(hbir.reshape(qw, [groups, out, k, c]), [0, 3, 2, 1]), [groups * c, *kernel, out])
         first = [p - e * (s - 1) for p, e, s in zip(padding, dilation, kernel)]
         dx = _conv((q, top), (wt, None), first, image, (1, 1), dilation, groups, turned=True)
-        if twice:  # reduce_sum would take longer
-            dx = hbir.add(*(hbir.slice(dx, [i, 0, 0, 0], [i + b, *x.type.shape[1:]], [1] * 4) for i in (0, b)))
+        if twice:
+            dx = _both(dx)
 
     # every pixel of the window against every output channel, a few images per product, then the sum over these parts;
     # the parts take turns if the windows of all images are too large
@@ -155,7 +161,8 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         g = product((dn, tn), (q, None))
         if groups > 1 and fine > 1:
             g = transpose(hbir.reshape(g, [many, groups, fine, o // groups * k * c]), [0, 2, 1, 3])
-        return hbir.reduce_sum(hbir.reshape(g, [many * fine, o, k * c]), [0])
+        g = hbir.reshape(g, [many * fine, o, k * c])
+        return _both(g) if many * fine == 2 else hbir.reduce_sum(g, [0])
 
     dw = hbir.reshape(functools.reduce(hbir.add, map(share, range(turns))), w.type.shape)
     db = hbir.reshape(hbir.reduce_sum(hbir.reduce_sum(d, [1, 2]), [0]), lift([o])) if mask[2] else None

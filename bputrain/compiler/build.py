@@ -36,7 +36,9 @@ def build(graph, inputs, outputs, path, target, jobs, integers=()):
         # hbdk4 prints its messages through Python, but compile() keeps the GIL: one from a worker thread hangs forever.
         # Without this handler they go straight to stderr.
         default.handler.detach()
+        # balance: 2, as hbdk4 recommends. A training step takes up to 6% less time than with 100, the default, on the board;
+        # hbdk4 itself expects it to take longer
         hbo = compile(m, march=target.march, path=os.path.join(d, "m.hbo"), opt=2, jobs=jobs, progress_bar=False,
-                      input_no_padding=True, output_no_padding=True, enable_hpc=True, core_num=1,
+                      input_no_padding=True, output_no_padding=True, enable_hpc=True, core_num=1, balance=2,
                       max_l2m_size=target.l2m * 2**20)
         link([hbo], path)
