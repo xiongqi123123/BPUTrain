@@ -9,6 +9,7 @@ losses and final weights of STEPS steps. Like the cores of the BPU, PyTorch norm
 import json
 import os
 import sys
+import tempfile
 
 import numpy as np
 import torch
@@ -236,6 +237,27 @@ def reject():
             print(f"OK rejected: {e}")
         else:
             raise AssertionError(f"{want} was accepted")
+
+    with tempfile.TemporaryDirectory() as d:
+        products(os.path.join(d, "good.hbm"), 1, 64)
+        try:
+            products(os.path.join(d, "bad.hbm"), 2, 16385)
+        except RuntimeError as e:
+            assert os.listdir(d) == ["good.hbm"], "there is an HBM in spite of the error"
+            print(f"OK rejected: what hbdk4 cannot convert, after another graph that it can: {e}")
+        else:
+            raise AssertionError("an error of hbdk4 was lost")
+
+
+def products(path, count, length):
+    """Compiles this many matrix products at once. If there are several, hbdk4 takes rows of up to 16384 numbers."""
+    from bputrain import compiler
+    from bputrain.compiler.build import build
+    from bputrain.compiler.ops.mac import product, quantize
+    from bputrain.targets import TARGETS
+
+    build(lambda a, b: (product(quantize(a), quantize(b)),), dict.fromkeys("ab", [count, 16, length]), ["out"], path,
+          TARGETS[compiler.TARGET], 4)
 
 
 if __name__ == "__main__":

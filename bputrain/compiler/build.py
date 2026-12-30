@@ -10,6 +10,8 @@ from hbdk4.compiler.utils import default
 
 def build(graph, inputs, outputs, path, target, jobs):
     """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, all f16; outputs: names."""
+    if not default.handler.attached:  # by the last build, see below; without it hbdk4 prints errors, but goes on
+        default.handler = default.default_context.attach_diagnostic_handler(default.callback)
     m = leap.leap_export(graph, *[leap.TensorType(list(s), leap.float16) for s in inputs.values()],
                          name=os.path.basename(path)[:-4]).module
     for a, k in zip(m[0].inputs, inputs):
