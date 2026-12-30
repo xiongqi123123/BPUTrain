@@ -62,8 +62,10 @@ def check(d):
     wd = np.broadcast_to(ref["wd"], len(names)) / t.meta["scale"]  # one for each parameter, or for all
     apart = lambda a, b: np.max([norm(a[k] - b[k]) / norm(np.sqrt(b[k[:-4] + "var"]) if k.endswith("mean") else b[k])
                                  for k in stats] or 0)
+    norms = []  # of the gradients, with clip_grad_norm
     for i in range(len(ref["losses"])):
         losses.append(t.step(x[i % len(x)], y(i % len(x)), lr=lr))
+        norms.append(t.grad_norm)
         if i == 0:  # slots started at 0: v is now the gradient, m a part of it, s its size; without slots use the update
             slot = next(iter(t.meta["slots"]), None)
             g = []
@@ -80,6 +82,8 @@ def check(d):
     move = [cos((w1[j] - w0[j])[k], (ref[f"w{j}"] - w0[j])[k]) for j, k in enumerate(live)]
     size = [norm((w1[j] - w0[j])[k]) / max(norm((ref[f"w{j}"] - w0[j])[k]), 1e-30) for j, k in enumerate(live)]
     err = np.abs(np.array(losses) - ref["losses"])
+    # of grad_norm, in the first step, where the weights are the same, and in all, where they drift apart as the losses do
+    clip = np.abs(np.array(norms) / ref["norms"] - 1) if "norms" in ref.files else None
     idle = [norm(ref[f"w{j}"] - w0[j]) < 1e-4 * norm(w0[j]) for j in range(len(names))]
     still = all(norm(w1[j] - w0[j]) < 0.01 * norm(w0[j]) for j in range(len(names)) if idle[j])
     g, move, size = ([v for v, i in zip(a, idle) if not i] for a in (g, move, size))
@@ -148,11 +152,22 @@ def check(d):
         equal = [np.array_equal(runs[0], r) for r in runs[1:]]
         print(f"    same as the first run: a second {equal[0]}, after other steps {equal[1]}, with seed 1 {equal[2]}")
         same = same and equal == [True, True, False]
+    twin = None
+    if os.path.isdir(plain := os.path.join(d, "plain")):  # clip_grad_norm that never clips changes nothing
+        runs = []
+        for path in d, plain:
+            u = bt.Trainer(path)
+            runs.append([u.step(x[i % len(x)], y(i % len(x)), lr=lr) for i in range(10)] + list(u.state_dict().values()))
+            u.close()
+        twin = all(np.array_equal(a, b) for a, b in zip(*runs))
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
     ok = ok and same and ahead and exact and strict and still and frozen is not False and off < 0.003
+    ok = ok and (clip is None or clip[0] < 0.005 and clip.max() < 0.02) and twin is not False
     print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, resumed {exact}, "
-          f"bad input rejected {strict}{'' if frozen is None else f', lr_scale 0 unchanged {frozen}'})", flush=True)
+          f"bad input rejected {strict}{'' if frozen is None else f', lr_scale 0 unchanged {frozen}'}"
+          f"{'' if clip is None else f', grad_norm off by {clip[0]:.4f} at first, {clip.max():.4f} at most'}"
+          f"{'' if twin is None else f', same as without clipping {twin}'})", flush=True)
     return ok
 
 

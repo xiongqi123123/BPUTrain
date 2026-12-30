@@ -67,11 +67,12 @@ def together(shapes):
     return seen, split, join
 
 
-def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=None, **extra):
+def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=None, clip=None, **extra):
     """Compile training steps and prediction for model on batches like x, which holds floats or the ids of an nn.Embedding,
     and the labels ys into directory out.
     loss(output, ys) is a sum over the batch, scale * loss what the user wants to minimize; outs: shapes that the model
-    returns in evaluation; groups: weight_decay and lr_scale by name of the parameter; extra: only for meta.json."""
+    returns in evaluation; groups: weight_decay and lr_scale by name of the parameter; clip: the largest norm of the
+    gradients, as torch.nn.utils.clip_grad_norm_; extra: only for meta.json."""
     target, batch = TARGETS[TARGET], list(x.shape)
     cores = math.gcd(len(x), target.cores)
     labels = [list(y.shape) for y in ys]
@@ -125,7 +126,12 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
         state, given = list(state[:len(state) - len(fixed)]), dict(zip(fixed, state[len(state) - len(fixed):]))
         lr, *undo = [lr] if optimizer.numbers == 1 else [
             hbir.slice(lr, begin=[0, 0, i], end=[1, 1, i + 1], step=[1, 1, 1]) for i in range(optimizer.numbers)]
-        g, t = total(), total(lambda v: hbir.mul(v, const(1 / cores))) if stats else None  # the sum may not fit in f16
+        if clip:  # by what the runtime found from norm, before weight decay as in PyTorch
+            cut, g = state.pop(0), state.pop(0)
+            g = hbir.mul(g, cut)
+        else:
+            g = total()
+        t = total(lambda v: hbir.mul(v, const(1 / cores))) if stats else None  # the sum may not fit in f16
         p, r, *slots = [state.pop(0) for _ in range(2 + len(optimizer.slots))]
         some = dataclasses.replace(optimizer, weight_decay=given["W"]) if "W" in given else optimizer
         d, slots = some.direction(g, slots, p, scale, *undo)
@@ -138,6 +144,13 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
             new += carry(b, hbir.add(e, step))
         return *new, hbir.abs(lr)
 
+    def norm(*gs):
+        """The gradient of a core's piece, summed over all cores, and in f32 the sum of its squares: first in rows of ALIGN,
+        which on the BPU is several times faster for large pieces than all at once."""
+        g = functools.reduce(hbir.add, gs)
+        w = f32(hbir.reshape(g, [1, -1, ALIGN]))
+        return hbir.reduce_sum(hbir.reduce_sum(hbir.mul(w, w), [2], keepDim=True), [1]), g
+
     def predict(x, *state):
         p, b = state[:len(weights)], state[len(weights):]
         return tuple(map(nchw, lower(fwd, [*split(p), *split_stats(b), nhwc(x)])))
@@ -148,14 +161,16 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
     os.makedirs(out, exist_ok=True)
     data = {"x": lift(x.shape)}
     sums = {"g": piece, "t": small} if stats else {"g": piece}
+    parts = {f"{k}core{c}": s for k, s in sums.items() for c in each}
     whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each},
              **{k + "0": piece for k in fixed}}  # these do not change: one buffer, see runtime.cc
     for graph, inputs, outputs in (
         (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights,
                 **({"noise": [1, 1, sum(n for n, _ in noise)]} if noise else {})},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
-        (update, {"lr": [1, 1, optimizer.numbers], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds,
-                  **{k: piece for k in fixed}},
+        *([(norm, {k: s for k, s in parts.items() if k[0] == "g"}, ["sq", "gsum"])] if clip else []),
+        (update, {"lr": [1, 1, optimizer.numbers], **({"cut": [1, 1, 1], "gsum": piece} if clip else {}),
+                  **{k: s for k, s in parts.items() if not clip or k[0] != "g"}, **kinds, **{k: piece for k in fixed}},
          [k + "_n" for k in kinds] + ["done"]),
         (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
@@ -175,9 +190,12 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
     np.savez(os.path.join(out, "init.npz"), **init)
     if fixed:
         extra["fixed"] = list(fixed)
+    if clip:
+        extra["clip"] = clip
     if noise:
         extra["noise"] = noise
-    form = 11 if fixed else 10 if "cross_entropy" in extra else 9 if noise else 8 if optimizer.numbers > 1 else 7
+    form = (12 if clip else 11 if fixed else 10 if "cross_entropy" in extra else 9 if noise else 8 if optimizer.numbers > 1
+            else 7)
     meta = dict(format=form, target=TARGET, cores=cores,
                 params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,

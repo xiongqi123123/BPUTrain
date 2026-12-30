@@ -20,12 +20,12 @@ def _library(target):
     lib = ctypes.CDLL(so)
     lib.bt_error.restype = ctypes.c_char_p
     lib.bt_open.restype = ctypes.c_void_p
-    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3 + [
-        ctypes.POINTER(ctypes.c_double), ctypes.c_int]
+    lib.bt_open.argtypes = [ctypes.c_char_p] * 5 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3 + [
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int] + [ctypes.c_double] * 2
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
     many, one = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_float)
     lib.bt_fill.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many]
-    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many, one, one] + [ctypes.c_uint64] * 2
+    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many, one, one] + [ctypes.c_uint64] * 2 + [one]
     lib.bt_predict.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many]
     lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
@@ -39,13 +39,16 @@ class Session:
     """The HBMs of a package loaded on the BPU, with the state (p0, r0, ...: see targets.py) in BPU memory."""
 
     _h = None
+    norm = None  # of the gradients in the last step, before clipping
 
-    def __init__(self, path, target, offsets, cores, classes, noise=()):
-        """classes: how many there are if the labels are class indices, otherwise 0. noise: see masks in noise.h."""
+    def __init__(self, path, target, offsets, cores, classes, noise=(), clip=0.0, scale=1.0):
+        """classes: how many there are if the labels are class indices, otherwise 0. noise: see masks in noise.h. clip: the
+        largest norm of the gradients, 0 for none; scale: from the loss of the BPU to that of the user."""
         self._lib = _library(target)
-        files = [os.path.join(path, f + ".hbm").encode() for f in ("grad", "update", "predict", "hold")]
+        files = [os.path.join(path, f + ".hbm").encode() for f in ("grad", "update", "predict", "hold", "norm")]
         self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores, classes,
-                                    (ctypes.c_double * (2 * len(noise)))(*(v for part in noise for v in part)), len(noise))
+                                    (ctypes.c_double * (2 * len(noise)))(*(v for part in noise for v in part)), len(noise),
+                                    clip, scale)
         if not self._h:
             raise RuntimeError(self._lib.bt_error().decode())
 
@@ -57,8 +60,9 @@ class Session:
         """Train on this input buffer, or put x and ys there first: two calls would let another Python thread in between.
         lr: a list of the numbers that update.hbm takes; seed and the number of the step decide what is random. Returns the
         loss summed over the batch."""
-        loss, at = ctypes.c_float(), None if x is None else x.ctypes.data
-        self._call(self._lib.bt_step, slot, at, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss, seed, step)
+        loss, norm, at = ctypes.c_float(), ctypes.c_float(), None if x is None else x.ctypes.data
+        self._call(self._lib.bt_step, slot, at, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss, seed, step, norm)
+        self.norm = norm.value
         return loss.value
 
     def predict(self, x, shapes):

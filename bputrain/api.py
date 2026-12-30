@@ -31,7 +31,7 @@ from .targets import FORMATS, TARGETS
 SAME = "format", "params", "stats", "slots", "betas", "scale"  # of meta.json, for training to go on with a saved state
 
 
-def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
+def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1, clip_grad_norm=None):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
 
     Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. If x is a tensor
@@ -45,6 +45,7 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     it must be a sum over the samples, not a mean.
     Divide by what depends on the whole batch, such as the number of objects, when you prepare y.
     The BPU computes loss_scale * loss, for gradients that f16 cannot hold otherwise (below 6e-5); the training is the same.
+    clip_grad_norm: as torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm) before every update.
     """
     import torch
     from torch import nn
@@ -57,6 +58,8 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     if frozen := [n for n, p in model.named_parameters() if not p.requires_grad]:
         raise NotImplementedError(f"frozen parameters are not supported: {frozen}; keep requires_grad and put them in a "
                                   "group with lr_scale=0, see the optimizer")
+    if clip_grad_norm is not None and not clip_grad_norm > 0:
+        raise ValueError(f"clip_grad_norm {clip_grad_norm}: give a number above 0, or None")
     groups = None  # weight_decay and lr_scale by name of the parameter
     if optimizer.params is not None:
         named, groups = {id(p): n for n, p in model.named_parameters()}, {}
@@ -118,8 +121,9 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     if len(x) > 1:
         _check_sum(total, output, ys, len(x) // 2)
         _check_sum(total, output, [torch.rand_like(v) for v in ys], len(x) // 2)  # zeros may hide a division by their sum
-    compiler.write_package(model, total, scale, optimizer, x, ys, out, jobs, [list(v.shape) for v in outs],
-                           groups, single=single, classes=classes, **({"cross_entropy": each} if each else {}))
+    compiler.write_package(model, total, scale, optimizer, x, ys, out, jobs, [list(v.shape) for v in outs], groups,
+                           clip_grad_norm and float(clip_grad_norm), single=single, classes=classes,
+                           **({"cross_entropy": each} if each else {}))
 
 
 def _check_sum(loss, output, ys, half):
@@ -167,7 +171,9 @@ class Trainer:
             raise RuntimeError(f"{path} has format {found}, this bputrain reads {FORMATS}: "
                                f"{'compile it again' if found < FORMATS[0] else 'it needs a newer one'}")
         self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"],
-                                self.meta["classes"] or 0, self.meta.get("noise", ()))
+                                self.meta["classes"] or 0, self.meta.get("noise", ()), self.meta.get("clip", 0.0),
+                                self.meta["scale"])
+        self.grad_norm = None  # of the gradients in the last step before clipping, with clip_grad_norm in compile()
         self._seed = int(seed)
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
@@ -196,6 +202,7 @@ class Trainer:
         finally:
             self._running = None
         self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
+        self.grad_norm = self._session.norm if "clip" in self.meta else None
         return loss * self.meta["scale"]
 
     def _ahead(self, batch):

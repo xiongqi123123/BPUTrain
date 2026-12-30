@@ -89,7 +89,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 ## 接口
 
-**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1)`**，在 x86 主机上
+**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1, clip_grad_norm=None)`**，在 x86 主机上
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
 - `loss`：`nn.CrossEntropyLoss`，可以带 `weight`、`ignore_index`、`label_smoothing`，或者[自己写的损失](#自定义损失)。默认的 `ignore_index=-100` 不起作用，标签里出现 -100 会报错：要忽略的标签请换成别的编号，例如 -1，并写明 `ignore_index=-1`。
@@ -98,6 +98,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `out`：训练包的输出目录。
 - `jobs`：编译线程数。
 - `loss_scale`：BPU 上算的是 `loss_scale × loss`，返回 loss 和更新权重时再除掉，训练结果不变。梯度小于 6e-5 时 f16 存不准，可以设成 1024 之类的数。
+- `clip_grad_norm`：每步更新前按总范数裁剪梯度，和每步调用 `torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm)` 相同。
 
 **`bt.Trainer(path, seed=0)`**，在板子上
 
@@ -108,6 +109,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后优化器从头开始，如动量归零 |
 | `save(path, resume=True)` | 连同动量、步数和随机数种子一起保存，`load(path)` 后接着训练，结果和没有中断逐位相同。只能用于同一个训练包，不能给 PyTorch 用 |
 | `state_dict()` | 以 numpy 数组返回权重和 `BatchNorm` 的滑动统计量 |
+| `grad_norm` | 编译时给了 `clip_grad_norm` 时，上一步裁剪前梯度的总范数，和 `clip_grad_norm_` 的返回值相同 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
 
 **`bt.prefetch(batches, trainer=None)`**：逐个返回 `batches` 里的数据，同时在后台准备下一个，BPU 不用等 CPU。传入 `Trainer` 时，`batches` 要逐个给出 `(x, y)`，后台还会提前把它们写进 BPU 内存，输入大的模型每步更快；这时返回的是只读的 numpy 数组，不能原地修改。
@@ -145,7 +147,7 @@ t.step(x, [target, weight], lr=0.01)
 | 激活函数 | `ReLU`、`LeakyReLU`、`PReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus`、`GLU` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`（2–100 类，可以带 `weight`、`ignore_index`、`label_smoothing`，`reduction` 为 `mean` 或 `sum`）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
-| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减）；参数分组，每组可以另设 `weight_decay` 和 `lr_scale` | |
+| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减）；参数分组，每组可以另设 `weight_decay` 和 `lr_scale`；按总范数裁剪梯度 | |
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。

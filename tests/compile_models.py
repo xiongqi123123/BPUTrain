@@ -35,9 +35,10 @@ def mlp(*sizes, bias=True):
     return nn.Sequential(*m[:-1])
 
 
-def parts(m):  # groups of the parameters of mlp(a, b, c): one that does not change, one without weight decay
-    return [dict(params=[m[0].weight], lr_scale=0), dict(params=[m[0].bias, m[2].bias], weight_decay=0, lr_scale=0.5),
-            dict(params=[m[2].weight])]
+def parts(m):  # groups of the parameters: the first does not change, vectors have no weight decay
+    first, *rest = m.parameters()
+    return [dict(params=[first], lr_scale=0), dict(params=[p for p in rest if p.dim() == 1], weight_decay=0, lr_scale=0.5),
+            dict(params=[p for p in rest if p.dim() > 1])]
 
 
 class Residual(nn.Module):  # not a plain chain: a skip connection, functional relu, flattened input
@@ -275,6 +276,9 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "groups": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, weight_decay=5e-3, params=parts))),
     "scaled": (lambda: mlp(784, 256, 10), (784,), 128, 10,  # one lr_scale for all
                ("RMSprop", dict(weight_decay=1e-3, params=lambda m: [dict(params=list(m.parameters()), lr_scale=0.25)]))),
+    "clipped": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10,  # batch normalization and groups too
+                ("SGD", dict(momentum=0.9, weight_decay=5e-3, params=parts, clip=0.3))),
+    "unclipped": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("AdamW", dict(weight_decay=0.05, clip=1e4, plain=True))),
     "groupsw": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("AdamW", dict(weight_decay=0.05, params=parts))),
     "nesterov": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, nesterov=True, weight_decay=5e-3))),
     "rmsprop": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", {})),
@@ -340,6 +344,7 @@ def check(name, out, jobs):
     make, shape, batch, classes, opt, *ce = MODELS[name]
     kind, args = ("SGD", dict(momentum=opt)) if isinstance(opt, float) else (opt[0], dict(opt[1]))
     lr, split = args.pop("lr", LR[kind]), args.pop("params", None)
+    clip, plain = args.pop("clip", None), args.pop("plain", False)  # plain: also a package without clipping, in d/plain
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
@@ -364,7 +369,9 @@ def check(name, out, jobs):
     pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
     groups = split(model) if split else None
     bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(groups, **args), example=(x[0], pick(0)), out=d, jobs=jobs,
-               **more)
+               clip_grad_norm=clip, **more)
+    if plain:
+        bt.compile(model, loss, getattr(bt, kind)(groups, **args), (x[0], pick(0)), os.path.join(d, "plain"), jobs, **more)
 
     decays = {id(p): g.get("weight_decay", args.get("weight_decay", 0.0)) for g in groups or () for p in g["params"]}
     wd = [0.0 if kind == "AdamW" else decays.get(id(p), args.get("weight_decay", 0.0)) for p in model.parameters()]
@@ -377,14 +384,19 @@ def check(name, out, jobs):
     with open(os.path.join(d, "meta.json")) as f:
         cores = json.load(f)["cores"]
     tensors = [dict(g, lr=lr * g.pop("lr_scale", 1)) for g in map(dict, groups)] if groups else model.parameters()
-    losses, opt = [], getattr(torch.optim, kind)(tensors, lr, **args)
+    losses, norms, opt = [], [], getattr(torch.optim, kind)(tensors, lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
         losses.append(step(model, totals[i % 8], x[i % 8], pick(i % 8), cores, i + 1))
         if i == 0:
             ref |= {f"g{j}": p.grad.numpy().copy() for j, p in enumerate(model.parameters())}
             ref |= {k: b.numpy().copy() for k, b in model.named_buffers()}
+        if clip:
+            norms.append(nn.utils.clip_grad_norm_(model.parameters(), clip).item())
         opt.step()
+    if clip:
+        ref["norms"] = norms
+        print(f"   {name}: gradients clipped in {sum(n > clip for n in norms)} of {STEPS} steps")
     ref |= {f"w{j}": p.detach().numpy() for j, p in enumerate(model.parameters())}
     np.savez_compressed(os.path.join(d, "ref.npz"), losses=losses, **ref)
     print(f"OK {name}: torch loss {losses[0]:.4f} -> {losses[-1]:.4f}")
@@ -442,6 +454,7 @@ def reject():
                        ("give lr_scale", lambda: bt.SGD([dict(params=m[0].parameters(), lr=0.1)])),
                        ("momentum in a group", lambda: bt.SGD([dict(params=m.parameters(), momentum=0.5)])),
                        ("parameters in no group", lambda: bt.compile(m, ce, bt.SGD(m[0].parameters()), (x, y), "/tmp/r")),
+                       ("above 0", lambda: bt.compile(m, ce, bt.SGD(), (x, y), "/tmp/r", clip_grad_norm=0)),
                        ("in two groups", lambda: bt.compile(m, ce, bt.SGD([dict(params=m.parameters()),
                                                                            dict(params=m[0].weight)]), (x, y), "/tmp/r"))):
         try:

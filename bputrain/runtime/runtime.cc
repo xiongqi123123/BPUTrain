@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <map>
@@ -72,15 +73,20 @@ constexpr int64_t kAlign = 256;  // bytes, of what starts inside a buffer
 constexpr uint32_t kMark = 0xffffffff;  // starts with a NaN in f16 and f32
 
 struct Trainer {
-  Model grad, update, predict, hold;
+  Model grad, update, predict, hold, norm;  // norm: only to clip gradients
   const std::vector<int64_t> offsets;  // where each tensor starts in the state, counted in f16
   const int cores, classes;  // classes: 0 if the labels are not class indices
+  const double clip, scale;  // the largest norm of the gradients, or 0; scale: from the loss of the BPU to that of the user
+  // from the end of a gradient on, up to where the next may start, in bytes: grad writes a few more there, left from what
+  // the BPU did before (seen: up to a multiple of 8 bytes), which can even be NaN; norm would count them
+  std::vector<std::array<int64_t, 2>> gaps;
   const std::vector<double> masks;  // see fill_noise
   std::array<uint64_t, 2> drawn{};  // seed and step that ahead is for; the first step is 1
   std::vector<uint64_t> ahead;  // what goes into noise next, drawn while the BPU computes gradients: 2 ms in a large model
   std::future<void> drawing;  // of ahead
   // 0x, 1x, 0y0, 1y0, ..., the two buffers of what grad takes, so that one can be filled while it reads the other, and 2x
-  // for predict; noise, lr, and loss, done, held or out0, out1, ... of each model; g0, g1, ..., t0, t1, ... of each core;
+  // for predict; noise, lr, cut, and loss, done, held or out0, out1, ..., sq, gsum of each model; g0, g1, ..., t0, t1, ...
+  // of each core;
   // p0, p1, r0, r1, ... the two buffers of the state
   std::map<std::string, hbUCPSysMem> mem;
   std::map<std::string, int64_t> stride;  // of all before g0 above: bytes from the part of one core to the next
@@ -100,14 +106,23 @@ struct Trainer {
     alloc(prefix + name, stride[prefix + name] * cores);
   }
 
-  Trainer(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-          std::vector<int64_t> offsets, int cores, int classes, std::vector<double> masks)
-      : offsets(std::move(offsets)), cores(cores), classes(classes), masks(std::move(masks)) {
+  Trainer(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm, const char *norm_hbm,
+          std::vector<int64_t> offsets, int cores, int classes, std::vector<double> masks, double clip, double scale)
+      : offsets(std::move(offsets)), cores(cores), classes(classes), clip(clip), scale(scale), masks(std::move(masks)) {
     try {
       grad.load(grad_hbm);
       update.load(update_hbm);
       predict.load(predict_hbm);
       hold.load(hold_hbm);
+      if (clip) {
+        norm.load(norm_hbm);
+        for (auto &n : norm.out) alloc_data(norm, n);
+        for (auto &n : grad.out)
+          if (n[0] == 'g') {
+            int64_t end = this->offsets.at(std::stoi(n.substr(1))) * 2 + grad.size(n);
+            if (end % kAlign) gaps.push_back({end, end / kAlign * kAlign + kAlign});
+          }
+      }
       for (auto &n : grad.in)
         if (n[0] == 'x' || n[0] == 'y') alloc_data(grad, n, "0"), alloc_data(grad, n, "1");
         else if (n == "noise") alloc_data(grad, n);  // only one: it is written in bt_step, see there
@@ -119,8 +134,9 @@ struct Trainer {
       alloc_data(update, "done");
       alloc_data(update, "lr");
       stride["lr"] = 0;  // the same for all
+      if (clip) alloc_data(update, "cut"), stride["cut"] = 0;
       for (auto &n : hold.in) alloc(n, hold.size(n));
-      for (auto *m : {&grad, &update, &predict, &hold})
+      for (auto *m : models())
         for (int c = 0; c < cores; c++)
           for (auto &p : m->prop)
             if (place(*m, p.first, c).memSize < static_cast<uint64_t>(m->size(p.first)))
@@ -137,18 +153,24 @@ struct Trainer {
   }
   ~Trainer() { release(); }
 
+  std::vector<Model *> models() {
+    std::vector<Model *> all{&grad, &update, &predict, &hold};
+    if (clip) all.push_back(&norm);
+    return all;
+  }
+
   void release() {
     if (drawing.valid()) drawing.wait();
     if (running)
       for (auto t : running->last) hbUCPWaitTaskDone(t, 0);
-    for (auto *m : {&grad, &update, &predict, &hold}) {
+    for (auto *m : models()) {
       for (auto t : m->last) hbUCPReleaseTask(t);
       m->last.clear();
     }
     for (auto &m : mem)
       if (m.second.virAddr) hbUCPFree(&m.second);
     mem.clear();
-    for (auto *m : {&grad, &update, &predict, &hold})
+    for (auto *m : models())
       if (m->packed) hbDNNRelease(m->packed), m->packed = nullptr;
   }
 
@@ -171,7 +193,7 @@ struct Trainer {
     for (auto &name : {n, (&m == &predict ? "2" : slot ? "1" : "0") + n})
       if (stride.count(name)) return part(name, c * stride.at(name));
     if (&m == &hold) return part(n, 0);
-    if (&m != &update) {
+    if (&m != &update && &m != &norm) {
       int i = std::stoi(n.substr(1));
       return n[0] == 'g' || n[0] == 't' ? part(n[0] + std::to_string(c), offsets.at(i) * 2) : state(n[0], i);
     }
@@ -309,12 +331,14 @@ extern "C" {
 
 const char *bt_error() { return g_error.c_str(); }
 
+// clip: the largest norm of the gradients, as torch.nn.utils.clip_grad_norm_, with norm_hbm; 0 for none
 Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-                 const int64_t *offsets, int tensors, int cores, int classes, const double *masks, int parts) {
+                 const char *norm_hbm, const int64_t *offsets, int tensors, int cores, int classes, const double *masks,
+                 int parts, double clip, double scale) {
   Trainer *t = nullptr;
   guard([&] {
-    t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores, classes,
-                    {masks, masks + 2 * parts});
+    t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, norm_hbm, {offsets, offsets + tensors}, cores, classes,
+                    {masks, masks + 2 * parts}, clip, scale);
   });
   return t;
 }
@@ -328,10 +352,11 @@ int bt_fill(Trainer *t, int slot, const void *x, const float *const *y) {
 }
 
 // One training step on input buffer 0 or 1, after bt_fill, or with x and y as there; lr: as many numbers as update.hbm
-// takes; seed and step: see fill_noise; *loss is the batch sum. The update still runs when this returns, so the BPU works
-// while the caller prepares the next batch; if it fails, the next call says so.
+// takes; seed and step: see fill_noise; *loss is the batch sum, *norm that of the gradients before clipping, as the user
+// sees it. The update still runs when this returns, so the BPU works while the caller prepares the next batch; if it
+// fails, the next call says so.
 int bt_step(Trainer *t, int slot, const void *x, const float *const *y, const float *lr, float *loss, uint64_t seed,
-            uint64_t step) {
+            uint64_t step, float *norm) {
   return guard([&] {
     if (x) t->fill(slot, x, y);
     t->slot = slot;
@@ -343,6 +368,24 @@ int bt_step(Trainer *t, int slot, const void *x, const float *const *y, const fl
       t->drawing = std::async(std::launch::async, [=] { t->draw(seed, step + 1); });
     }
     t->run(t->grad);
+    if (t->clip) {  // the sum of the gradients of all cores, its sum of squares on each core
+      for (int c = 0; c < t->cores; c++)
+        for (auto &g : t->gaps) {
+          auto m = t->part("g" + std::to_string(c), g[0]);
+          m.memSize = g[1] - g[0];
+          // what the cache holds of the gradient around them is old: it must not be written back
+          check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
+          std::memset(m.virAddr, 0, m.memSize);
+          check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
+        }
+      t->run(t->norm);
+      double sum = 0;
+      t->read("sq", [&](const void *s, int) { sum += *static_cast<const float *>(s); });
+      *norm = std::sqrt(sum) * t->scale;
+      double c = t->clip / (std::sqrt(sum) * t->scale + 1e-6);  // as torch.nn.utils.clip_grad_norm_: a NaN stays
+      const float cut = c >= 1 ? 1 : c;
+      t->write(t->update, "cut", &cut);
+    }
     t->write(t->update, "lr", lr);
     t->submit(t->update);
     *loss = 0;

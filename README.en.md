@@ -89,7 +89,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 ## API
 
-**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1)`**, on the x86 host
+**`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1, clip_grad_norm=None)`**, on the x86 host
 
 - `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
 - `loss`: `nn.CrossEntropyLoss`, also with `weight`, `ignore_index` and `label_smoothing`, or [one of your own](#custom-losses). The default `ignore_index=-100` has no effect, a label -100 is an error: give the labels to ignore another number, such as -1, and write `ignore_index=-1`.
@@ -98,6 +98,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
 - `loss_scale`: the BPU computes `loss_scale × loss` and divides again when it updates the weights and returns the loss, so the training is the same. f16 is inaccurate for gradients below 6e-5; a value like 1024 helps.
+- `clip_grad_norm`: clips the gradients by their total norm before every update, like `torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm)` at every step.
 
 **`bt.Trainer(path, seed=0)`**, on the board
 
@@ -108,6 +109,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. The optimizer starts afresh after loading, e.g. momentum is 0 |
 | `save(path, resume=True)` | Also saves momentum, the number of steps and the seed of random numbers: after `load(path)`, training goes on bit for bit as if it had not stopped. Only for the same training package, not for PyTorch |
 | `state_dict()` | Returns the weights and the running statistics of `BatchNorm` as numpy arrays |
+| `grad_norm` | With `clip_grad_norm` in compile, the total norm of the gradients of the last step before clipping, what `clip_grad_norm_` returns |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
 
 **`bt.prefetch(batches, trainer=None)`** yields what is in `batches` while the next item is prepared in the background, so the BPU does not wait for the CPU. With a `Trainer`, `batches` must yield pairs `(x, y)`, which are also copied to BPU memory in the background; this makes the steps of models with large inputs faster. What it yields are then read-only numpy arrays, which cannot be changed in place.
@@ -145,7 +147,7 @@ t.step(x, [target, weight], lr=0.01)
 | Activations | `ReLU`, `LeakyReLU`, `PReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus`, `GLU` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes, also with `weight`, `ignore_index` and `label_smoothing`, `reduction` `mean` or `sum`); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
-| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay); groups of parameters, each with its own `weight_decay` and `lr_scale` | |
+| Optimizer | SGD (with or without momentum, Nesterov momentum and weight decay), Adam, AdamW and RMSprop (with or without weight decay); groups of parameters, each with its own `weight_decay` and `lr_scale`; clipping gradients by their total norm | |
 | Parallelism | all cores of one BPU | |
 
 An unsupported operator is reported by name before compilation starts.
