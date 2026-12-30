@@ -5,7 +5,7 @@
 
     t = bt.Trainer("mnist_train")
     loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats or ids, y: as in example; bt.compile has fixed the shapes
-    for x, y in bt.prefetch(batches):       # prepares the next batch while the BPU works
+    for x, y in bt.prefetch(batches, t):    # prepares the next batch while the BPU works
         loss = t.step(x, y, lr=0.1)
     logits = t.predict(x)           # what the model returns, for any number of samples
     t.save("mnist.npz")             # float32, keyed and shaped like model.state_dict()
@@ -18,7 +18,9 @@ share is the training package, described in targets.py.
 import copy
 import json
 import math
+import operator
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -105,13 +107,22 @@ def _check_sum(loss, output, ys, half):
                          f"for its halves {first:.6g} and {second:.6g}")
 
 
-def prefetch(batches):
-    """Yields what the iterable batches yields, while a thread already prepares the next one: the BPU need not wait."""
+def prefetch(batches, trainer=None):
+    """Yields what the iterable batches yields, while a thread already prepares the next one: the BPU need not wait.
+
+    With the Trainer whose step(x, y, lr) takes them, batches must yield pairs x, y. The thread then also copies them to BPU
+    memory, which step would do first. They come as numpy arrays that cannot be changed in place: step would not notice.
+    """
     batches, end = iter(batches), object()
+
+    def prepare():
+        batch = next(batches, end)
+        return batch if trainer is None or batch is end else trainer._ahead(batch)
+
     with ThreadPoolExecutor(1) as thread:
-        later = thread.submit(next, batches, end)
+        later = thread.submit(prepare)
         while (now := later.result()) is not end:
-            later = thread.submit(next, batches, end)
+            later = thread.submit(prepare)
             yield now
 
 
@@ -131,12 +142,53 @@ class Trainer:
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
                 self._session.write(k, init[k])
+        # The two input buffers: the arrays that prefetch put there for a step to come, the one it filled last, and the one
+        # that a running step reads. Under _lock, but filling is not, so that step need not wait for it.
+        self._ready, self._last, self._running, self._lock = [(), ()], 1, None, threading.Lock()
+        self._filling = threading.Lock()  # held by the thread that does
         self._steps = 0  # since the optimizer started from zero
         self._counters = dict(self.meta["counters"])
 
     def step(self, x, y, lr):
         """One training step; returns the loss before it. y: one array or a list of them, as in the example for compile()."""
-        x, ys = self._input(x), [np.asarray(v) for v in ([y] if self.meta["single"]["y"] else y)]
+        steps, lr = self._steps + 1, [lr]
+        if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
+            b1, b2 = self.meta["betas"]
+            fix = math.sqrt((1 - b2**steps) / (1 - b2)) / (1 - b1**steps)
+            lr = [lr[0] * fix, 1 / fix]  # update.hbm takes the second one for AdamW only
+        data = [x, *([y] if self.meta["single"]["y"] else y)]
+        with self._lock:
+            ready = [i for i, v in enumerate(self._ready) if len(v) == len(data) and all(map(operator.is_, v, data))]
+            slot = ready[0] if ready else 1 - self._last  # never the one being filled
+            self._ready[slot], self._running = (), slot
+        try:
+            loss = self._session.step(slot, lr, *(() if ready else self._inputs(data)))
+        finally:
+            self._running = None
+        self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
+        return loss * self.meta["scale"]
+
+    def _ahead(self, batch):
+        """For prefetch: x and y as arrays that cannot be changed, already in the input buffer that no step needs."""
+        x, y = batch
+        single = self.meta["single"]["y"]
+        data = [np.asarray(v).view() for v in (x, *([y] if single else y))]
+        for v in data:
+            v.flags.writeable = False
+        with self._filling:
+            with self._lock:
+                slot = 1 - (self._last if self._running is None else self._running)
+                self._ready[slot], self._last = (), slot
+            try:
+                self._session.fill(slot, *self._inputs(data))
+                self._ready[slot] = data
+            except Exception:
+                pass  # the same happens again in step, which is where it belongs
+        return data[0], data[1] if single else data[1:]
+
+    def _inputs(self, data):
+        """x and what y holds, checked, as the arrays that Session takes."""
+        x, ys = self._input(data[0]), [np.asarray(v) for v in data[1:]]
         got, want = [list(v.shape) for v in (x, *ys)], [self.meta.get("ids") or self.meta["x"], *self.meta["y"]]
         if got != want:
             raise ValueError(f"expected x {want[0]} and y {want[1:]}, got x {got[0]} and y {got[1:]}")
@@ -146,14 +198,7 @@ class Trainer:
                     raise ValueError(f"y must hold integer class labels, got {v.dtype}")
             elif v.dtype.kind in "iu" and (v.min() < -2048 or v.max() > 2048):
                 raise ValueError("y has integers beyond 2048, which f16 cannot hold")
-        steps, lr = self._steps + 1, [lr]
-        if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
-            b1, b2 = self.meta["betas"]
-            fix = math.sqrt((1 - b2**steps) / (1 - b2)) / (1 - b1**steps)
-            lr = [lr[0] * fix, 1 / fix]  # update.hbm takes the second one for AdamW only
-        loss = self._session.step(x, [np.ascontiguousarray(v, np.float32) for v in ys], lr)
-        self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
-        return loss * self.meta["scale"]
+        return x, [np.ascontiguousarray(v, np.float32) for v in ys]
 
     def predict(self, x):
         """What the model returns in evaluation, e.g. logits, for any number of samples."""
@@ -208,5 +253,5 @@ class Trainer:
 
     def close(self):
         """Free the BPU memory; also happens when the object is garbage collected."""
-        if self._session:
+        with self._filling:
             self._session.close()

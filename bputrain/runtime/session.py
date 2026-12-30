@@ -22,7 +22,8 @@ def _library(target):
     lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
     many, one = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_float)
-    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many, one, one]
+    lib.bt_fill.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many]
+    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many, one, one]
     lib.bt_predict.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many]
     lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
@@ -46,27 +47,31 @@ class Session:
         if not self._h:
             raise RuntimeError(self._lib.bt_error().decode())
 
-    def step(self, x, ys, lr):
-        """x: float32 or, for ids, int32, the labels ys: float32 arrays, lr: a list of the numbers that update.hbm takes.
-        Returns the loss summed over the batch."""
-        loss = ctypes.c_float()
-        self._check(self._lib.bt_step(self._h, x.ctypes.data, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss))
+    def fill(self, slot, x, ys):
+        """Put a batch into input buffer 0 or 1. x: float32 or, for ids, int32, the labels ys: float32 arrays."""
+        self._call(self._lib.bt_fill, slot, x.ctypes.data, _pointers(ys))
+
+    def step(self, slot, lr, x=None, ys=()):
+        """Train on this input buffer, or put x and ys there first: two calls would let another Python thread in between.
+        lr: a list of the numbers that update.hbm takes. Returns the loss summed over the batch."""
+        loss, at = ctypes.c_float(), None if x is None else x.ctypes.data
+        self._call(self._lib.bt_step, slot, at, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss)
         return loss.value
 
     def predict(self, x, shapes):
         """x: exactly one batch. Returns arrays of these shapes."""
         outs = [np.empty(s, np.float32) for s in shapes]
-        self._check(self._lib.bt_predict(self._h, x.ctypes.data, _pointers(outs)))
+        self._call(self._lib.bt_predict, x.ctypes.data, _pointers(outs))
         return outs
 
     def read(self, name, shape):
         a = np.empty([shape[i] for i in (0, 2, 3, 1)] if len(shape) == 4 else shape, F16)
-        self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 0))
+        self._call(self._lib.bt_state, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 0)
         return a.transpose(0, 3, 1, 2) if a.ndim == 4 else a
 
     def write(self, name, value):
         a = np.ascontiguousarray(value.transpose(0, 2, 3, 1) if value.ndim == 4 else value, F16)
-        self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 1))
+        self._call(self._lib.bt_state, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 1)
 
     def close(self):
         if self._h:
@@ -75,6 +80,8 @@ class Session:
 
     __del__ = close
 
-    def _check(self, code):
-        if code:
+    def _call(self, f, *args):
+        if not self._h:
+            raise RuntimeError("this Trainer is closed")
+        if f(self._h, *args):
             raise RuntimeError(self._lib.bt_error().decode())

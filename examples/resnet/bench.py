@@ -40,8 +40,7 @@ def pytorch(model, device):
     return step, predict
 
 
-def bpu(model, path):
-    trainer = bt.Trainer(path)
+def bpu(model, trainer):
     with tempfile.TemporaryDirectory() as d:
         np.savez(os.path.join(d, "w.npz"), **{k: v.numpy() for k, v in model.state_dict().items()})
         trainer.load(os.path.join(d, "w.npz"))
@@ -55,12 +54,13 @@ if __name__ == "__main__":
     x_test = images(x_test)
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
-    step, predict = bpu(build(), compiled) if kind == "bpu" else pytorch(build(), kind)
+    trainer = bt.Trainer(compiled) if kind == "bpu" else None
+    step, predict = bpu(build(), trainer) if trainer else pytorch(build(), kind)
     wall = busy = steps = 0
     for epoch in range(epochs):
         t, c, order = time.perf_counter(), time.process_time(), rng.permutation(len(x))
         batches = ((images(x[b], rng), y[b]) for b in order[:len(x) // BATCH * BATCH].reshape(-1, BATCH))
-        for i, (xb, yb) in enumerate(bt.prefetch(batches)):
+        for i, (xb, yb) in enumerate(bt.prefetch(batches, trainer)):
             step(xb, yb, lr=rate((epoch + i * BATCH / len(x)) / epochs))
             steps += 1
             if time.perf_counter() - t > limit:

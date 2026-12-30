@@ -4,9 +4,9 @@
 Fails if a gradient has cos < 0.96 to autograd (rounding activations to int8 already moves the first layer of a CNN to
 0.968-0.989, depending on the random numbers), if 40 training steps move a weight elsewhere or 12% less or more than in
 PyTorch (int8 alone: cos down to 0.978 in the windows model, again depending on the random numbers), if a reloaded checkpoint
-predicts something else, if bad input is accepted, or if running statistics are off by 0.3% (means: of the standard
-deviation) after the first step, or long after a few batches of huge inputs. With batch normalization, int8 alone moves small
-gradients to 0.95 and weights to 0.94 and 12%.
+predicts something else, if prefetch with the trainer changes a number, if bad input is accepted, or if running statistics
+are off by 0.3% (means: of the standard deviation) after the first step, or long after a few batches of huge inputs. With
+batch normalization, int8 alone moves small gradients to 0.95 and weights to 0.94 and 12%.
 A bias in front of it has no gradient; it must stay within 1% of where it was.
 """
 
@@ -79,6 +79,12 @@ def check(d):
         n = len(x[0]) + 3  # not a multiple of the batch
         z = np.concatenate([x[0], x[1]])[:n]
         same = all(np.array_equal(a, b) and len(a) == n for a, b in zip(predict(u, z), predict(t, z)))
+        runs = []
+        for trainer in None, t:
+            t.load(f)
+            batches = [(x[i % len(x)], y(i % len(x))) for i in range(6)]
+            runs.append([*(t.step(*b, lr=lr) for b in bt.prefetch(batches, trainer)), *t.state_dict().values()])
+        ahead = all(np.array_equal(a, b) for a, b in zip(*runs))
     if stats:
         for i in range(600):
             if i == 300:
@@ -94,8 +100,8 @@ def check(d):
         strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
-    ok = ok and same and strict and still and off < 0.003
-    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, bad input rejected {strict})", flush=True)
+    ok = ok and same and ahead and strict and still and off < 0.003
+    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, bad input rejected {strict})", flush=True)
     return ok
 
 

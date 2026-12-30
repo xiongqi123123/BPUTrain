@@ -37,7 +37,7 @@ if __name__ == "__main__":
         start, order = time.perf_counter(), rng.permutation(len(x))
         lr = 1e-3 * (1 - epoch / epochs)
         batches = ((images(x[b], rng), y[b]) for b in order[:len(x) // size * size].reshape(-1, size))
-        for xb, yb in bt.prefetch(batches):
+        for xb, yb in bt.prefetch(batches, trainer):
             loss = trainer.step(xb, yb, lr=lr)
         seconds = time.perf_counter() - start
         accuracy = (trainer.predict(images(x_test)).argmax(-1) == y_test).mean()

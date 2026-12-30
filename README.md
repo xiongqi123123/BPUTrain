@@ -109,10 +109,10 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `state_dict()` | 以 numpy 数组返回权重和 `BatchNorm` 的滑动统计量 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
 
-**`bt.prefetch(batches)`**：逐个返回 `batches` 里的数据，同时在后台准备下一个，BPU 不用等 CPU。
+**`bt.prefetch(batches, trainer=None)`**：逐个返回 `batches` 里的数据，同时在后台准备下一个，BPU 不用等 CPU。传入 `Trainer` 时，`batches` 要逐个给出 `(x, y)`，后台还会提前把它们写进 BPU 内存，输入大的模型每步更快；这时返回的是只读的 numpy 数组，不能原地修改。
 
 ```python
-for x, y in bt.prefetch(batches):
+for x, y in bt.prefetch(batches, t):
     loss = t.step(x, y, lr=0.1)
 ```
 

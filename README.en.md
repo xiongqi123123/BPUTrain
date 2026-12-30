@@ -109,10 +109,10 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | `state_dict()` | Returns the weights and the running statistics of `BatchNorm` as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
 
-**`bt.prefetch(batches)`** yields what is in `batches` while the next item is prepared in the background, so the BPU does not wait for the CPU.
+**`bt.prefetch(batches, trainer=None)`** yields what is in `batches` while the next item is prepared in the background, so the BPU does not wait for the CPU. With a `Trainer`, `batches` must yield pairs `(x, y)`, which are also copied to BPU memory in the background; this makes the steps of models with large inputs faster. What it yields are then read-only numpy arrays, which cannot be changed in place.
 
 ```python
-for x, y in bt.prefetch(batches):
+for x, y in bt.prefetch(batches, t):
     loss = t.step(x, y, lr=0.1)
 ```
 

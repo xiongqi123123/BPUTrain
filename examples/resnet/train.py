@@ -47,7 +47,7 @@ if __name__ == "__main__":
     for epoch in range(epochs):
         start, order = time.perf_counter(), rng.permutation(len(x))
         batches = ((images(x[b], rng), y[b]) for b in order[:steps * size].reshape(steps, size))
-        for i, (xb, yb) in enumerate(bt.prefetch(batches)):
+        for i, (xb, yb) in enumerate(bt.prefetch(batches, trainer)):
             loss = trainer.step(xb, yb, lr=rate((epoch + i / steps) / epochs))
         seconds = time.perf_counter() - start
         accuracy = (trainer.predict(images(x_test)).argmax(-1) == y_test).mean()
