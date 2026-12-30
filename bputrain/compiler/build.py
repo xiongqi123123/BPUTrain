@@ -10,11 +10,12 @@ from hbdk4.compiler.utils import default
 
 
 def build(graph, inputs, outputs, path, target, jobs, integers=()):
-    """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, f16 or, if among integers, int32; outputs:
-    names."""
+    """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, f16 or, if among integers, int32, and
+    int16 for noise; outputs: names."""
     if not default.handler.attached:  # by the last build, see below; without it hbdk4 prints errors, but goes on
         default.handler = default.default_context.attach_diagnostic_handler(default.callback)
-    types = [leap.TensorType(list(s), leap.int32 if k in integers else leap.float16) for k, s in inputs.items()]
+    kind = lambda k: leap.int16 if k == "noise" else leap.int32 if k in integers else leap.float16
+    types = [leap.TensorType(list(s), kind(k)) for k, s in inputs.items()]
     m = leap.leap_export(graph, *types, name=os.path.basename(path)[:-4]).module
     for a, k in zip(m[0].inputs, inputs):
         a.name = k

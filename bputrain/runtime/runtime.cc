@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "noise.h"
+
 namespace {
 
 thread_local std::string g_error;
@@ -53,8 +55,8 @@ struct Model {
   // bytes of a tensor; padded layouts are refused because buffers are filled and swapped as plain arrays
   int64_t size(const std::string &name) const {
     const auto &p = prop.at(name);
-    int64_t bytes = p.tensorType == HB_DNN_TENSOR_TYPE_F16 ? 2 : 4;
-    if (p.tensorType != HB_DNN_TENSOR_TYPE_F16 && p.tensorType != HB_DNN_TENSOR_TYPE_F32 &&
+    int64_t bytes = p.tensorType == HB_DNN_TENSOR_TYPE_F16 || p.tensorType == HB_DNN_TENSOR_TYPE_S16 ? 2 : 4;
+    if (bytes != 2 && p.tensorType != HB_DNN_TENSOR_TYPE_F32 &&
         p.tensorType != HB_DNN_TENSOR_TYPE_S32)
       throw std::runtime_error(name + ": unexpected data type " + std::to_string(p.tensorType));
     for (int d = p.validShape.numDimensions - 1; d >= 0; d--) {
@@ -73,9 +75,13 @@ struct Trainer {
   Model grad, update, predict, hold;
   const std::vector<int64_t> offsets;  // where each tensor starts in the state, counted in f16
   const int cores, classes;  // classes: 0 if the labels are not class indices
+  const std::vector<double> masks;  // see fill_noise
+  std::array<uint64_t, 2> drawn{};  // seed and step that ahead is for; the first step is 1
+  std::vector<uint64_t> ahead;  // what goes into noise next, drawn while the BPU computes gradients: 2 ms in a large model
+  std::future<void> drawing;  // of ahead
   // 0x, 1x, 0y0, 1y0, ..., the two buffers of what grad takes, so that one can be filled while it reads the other, and 2x
-  // for predict; lr, and loss, done, held or out0, out1, ... of each model; g0, g1, ..., t0, t1, ... of each core; p0, p1,
-  // r0, r1, ... the two buffers of the state
+  // for predict; noise, lr, and loss, done, held or out0, out1, ... of each model; g0, g1, ..., t0, t1, ... of each core;
+  // p0, p1, r0, r1, ... the two buffers of the state
   std::map<std::string, hbUCPSysMem> mem;
   std::map<std::string, int64_t> stride;  // of all before g0 above: bytes from the part of one core to the next
   int cur = 0, slot = 0;  // the buffers that the next step reads: of the state, of x, y0, y1, ...
@@ -95,8 +101,8 @@ struct Trainer {
   }
 
   Trainer(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-          std::vector<int64_t> offsets, int cores, int classes)
-      : offsets(std::move(offsets)), cores(cores), classes(classes) {
+          std::vector<int64_t> offsets, int cores, int classes, std::vector<double> masks)
+      : offsets(std::move(offsets)), cores(cores), classes(classes), masks(std::move(masks)) {
     try {
       grad.load(grad_hbm);
       update.load(update_hbm);
@@ -104,8 +110,10 @@ struct Trainer {
       hold.load(hold_hbm);
       for (auto &n : grad.in)
         if (n[0] == 'x' || n[0] == 'y') alloc_data(grad, n, "0"), alloc_data(grad, n, "1");
+        else if (n == "noise") alloc_data(grad, n);  // only one: it is written in bt_step, see there
       alloc_data(predict, "x", "2");
       alloc_data(grad, "loss");
+      if (!this->masks.empty()) ahead.resize(stride.at("noise") / 8 * cores);
       for (auto &n : predict.out) alloc_data(predict, n);
       alloc_data(hold, "held");
       alloc_data(update, "done");
@@ -130,6 +138,7 @@ struct Trainer {
   ~Trainer() { release(); }
 
   void release() {
+    if (drawing.valid()) drawing.wait();
     if (running)
       for (auto t : running->last) hbUCPWaitTaskDone(t, 0);
     for (auto *m : {&grad, &update, &predict, &hold}) {
@@ -259,6 +268,17 @@ struct Trainer {
         write(grad, n, n[0] == 'x' ? x : y[std::stoi(n.substr(1))], std::to_string(slot));
   }
 
+  void draw(uint64_t seed, uint64_t step) {
+    drawn = {};
+    std::vector<std::future<void>> parts;
+    for (int c = 0; c < cores; c++)
+      parts.push_back(std::async(std::launch::async, [=] {
+        fill_noise(&ahead[c * ahead.size() / cores], masks, seed, step, c);
+      }));
+    for (auto &p : parts) p.get();
+    drawn = {seed, step};
+  }
+
   // use(first byte of a core's part, core)
   template <class F>
   void read(const std::string &name, F use) {
@@ -285,10 +305,11 @@ extern "C" {
 const char *bt_error() { return g_error.c_str(); }
 
 Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
-                 const int64_t *offsets, int tensors, int cores, int classes) {
+                 const int64_t *offsets, int tensors, int cores, int classes, const double *masks, int parts) {
   Trainer *t = nullptr;
   guard([&] {
-    t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores, classes);
+    t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + tensors}, cores, classes,
+                    {masks, masks + 2 * parts});
   });
   return t;
 }
@@ -302,12 +323,20 @@ int bt_fill(Trainer *t, int slot, const void *x, const float *const *y) {
 }
 
 // One training step on input buffer 0 or 1, after bt_fill, or with x and y as there; lr: as many numbers as update.hbm
-// takes; *loss is the batch sum. The update still runs when this returns, so the BPU works while the caller prepares the
-// next batch; if it fails, the next call says so.
-int bt_step(Trainer *t, int slot, const void *x, const float *const *y, const float *lr, float *loss) {
+// takes; seed and step: see fill_noise; *loss is the batch sum. The update still runs when this returns, so the BPU works
+// while the caller prepares the next batch; if it fails, the next call says so.
+int bt_step(Trainer *t, int slot, const void *x, const float *const *y, const float *lr, float *loss, uint64_t seed,
+            uint64_t step) {
   return guard([&] {
     if (x) t->fill(slot, x, y);
     t->slot = slot;
+    if (!t->masks.empty()) {  // here, not in bt_fill: what is random depends on the step, not on the batch
+      if (t->drawing.valid()) t->drawing.get();
+      if (t->drawn != std::array<uint64_t, 2>{seed, step}) t->draw(seed, step);
+      const int64_t n = t->ahead.size() / t->cores;
+      t->write("noise", [&](__fp16 *d, int c) { std::memcpy(d, &t->ahead[c * n], n * 8); });
+      t->drawing = std::async(std::launch::async, [=] { t->draw(seed, step + 1); });
+    }
     t->run(t->grad);
     t->write(t->update, "lr", lr);
     t->submit(t->update);

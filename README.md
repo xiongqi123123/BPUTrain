@@ -99,7 +99,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `jobs`：编译线程数。
 - `loss_scale`：BPU 上算的是 `loss_scale × loss`，返回 loss 和更新权重时再除掉，训练结果不变。梯度小于 6e-5 时 f16 存不准，可以设成 1024 之类的数。
 
-**`bt.Trainer(path)`**，在板子上
+**`bt.Trainer(path, seed=0)`**，在板子上
 
 | 方法 | 作用 |
 | --- | --- |
@@ -139,8 +139,8 @@ t.step(x, [target, weight], lr=0.01)
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Embedding`、`Flatten`、拼接、切分和切片 | |
-| 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`（`dropout=0`）、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | `Dropout` |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Embedding`、`Dropout`、`Dropout1d/2d`、`Flatten`、拼接、切分和切片 | |
+| 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | |
 | 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`（2–100 类）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
@@ -150,6 +150,7 @@ t.step(x, [target, weight], lr=0.01)
 用到不支持的算子时，编译前就会报错并指出是哪个。
 
 - 模型在训练中自己改的状态，只有 BatchNorm 的统计量会保留。
+- `Dropout` 的随机数由 `Trainer(path, seed=0)` 的种子和加载权重后的第几步决定，同一种子每次训练结果相同。要每次不同，或者加载权重接着训练，就换一个 `seed`。
 - `example` 的 `x` 是 `int32` 或 `int64` 时，`x` 就是 `Embedding` 的编号，`step` 和 `predict` 也传整数。编号除了查表，只能和整数比较，例如填充掩码 `x == 0`。
 
 `BatchNorm` 和 `InstanceNorm` 的输入减去均值后，绝对值不能超过 4095，否则结果会算错。正常训练到不了这么大。

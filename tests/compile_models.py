@@ -15,8 +15,11 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils._pytree import tree_leaves
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import bputrain as bt
+from bputrain.compiler.dropout import mask, words
+from check_noise import draw
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../examples/resnet"))
 from model import build as resnet
@@ -120,15 +123,20 @@ class Activations(nn.Module):  # each for some of the features
 
 
 class Transformer(nn.Module):  # of a sequence of 12 vectors; the first layer normalizes before and the second after
-    def __init__(self):
+    def __init__(self, dropout=0.0):
         super().__init__()
         self.inp, self.pos = nn.Linear(16, 32), nn.Parameter(torch.randn(1, 12, 32) * 0.02)
-        self.layers = nn.Sequential(*(nn.TransformerEncoderLayer(32, 4, 64, 0.0, f, batch_first=True, norm_first=first)
+        self.layers = nn.Sequential(*(nn.TransformerEncoderLayer(32, 4, 64, dropout, f, batch_first=True, norm_first=first)
                                       for f, first in (("gelu", True), ("relu", False))))
         self.norm, self.out = nn.GroupNorm(4, 12), nn.Linear(32, 5)
 
     def forward(self, x):
         return self.out(self.norm(self.layers(self.inp(x) + self.pos)).mean(1))
+
+
+def dropout():
+    return nn.Sequential(nn.Conv2d(3, 16, 3, 2, 1), nn.ReLU(), nn.Dropout2d(0.2), nn.Flatten(), nn.Dropout(0.1),
+                         nn.Linear(1024, 100), nn.ReLU(), nn.Dropout(), nn.Linear(100, 10))
 
 
 class Words(nn.Module):  # sequences of ids, 0 where they have ended
@@ -248,6 +256,8 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "functions": (Functions, (100,), 64, 5, 0.9),
     "activations": (Activations, (100,), 64, 5, 0.9),
     "transformer": (Transformer, (12, 16), 64, 5, ("SGD", dict(momentum=0.9))),
+    "bert": (lambda: Transformer(0.1), (12, 16), 36, 5, ("AdamW", {})),
+    "dropout": (dropout, (3, 16, 16), 30, 10, 0.9),  # for two cores
     "words": (Words, (12,), 64, 5, ("SGD", dict(momentum=0.9))),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "boxes": (Boxes, (100,), 64, None, 0.9),  # None: labels and loss of its own, the labels a list of 3
@@ -256,13 +266,28 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
 }
 
 
-def step(model, loss, x, y, cores):
+class Masks(TorchDispatchMode):  # PyTorch gets the random masks of the board for Trainer(seed=0)
+    def __init__(self, step, core):
+        super().__init__()
+        self.at, self.part = (0, step, core), 0
+
+    def __torch_dispatch__(self, f, types, args=(), kwargs=None):
+        if f is not torch.ops.aten.bernoulli_.float:
+            return f(*args, **(kwargs or {}))
+        x, keep = (*args, 0.5)[:2]  # PyTorch leaves out what is the default
+        noise = torch.from_numpy(draw(*self.at, self.part, words(x.shape), keep))
+        self.part += 1
+        return x.copy_(mask(noise[None, None], 0, x.shape))
+
+
+def step(model, loss, x, y, cores, count):
     """Loss and gradients of a batch; running statistics get the average of what the shares of the cores make them."""
     old, new, total = [b.clone() for b in model.buffers()], [], 0
-    for part in torch.arange(len(x)).chunk(cores):
+    for core, part in enumerate(torch.arange(len(x)).chunk(cores)):
         for buffer, v in zip(model.buffers(), old):
             buffer.copy_(v)
-        value = loss(model(x[part]), [v[part] for v in y] if isinstance(y, list) else y[part])
+        with Masks(count, core):
+            value = loss(model(x[part]), [v[part] for v in y] if isinstance(y, list) else y[part])
         value.backward()
         new.append([b.clone() for b in model.buffers()])
         total += value.item()
@@ -299,7 +324,7 @@ def check(name, out, jobs):
     losses, opt = [], getattr(torch.optim, kind)(model.parameters(), lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
-        losses.append(step(model, total, x[i % 8], pick(i % 8), cores))
+        losses.append(step(model, total, x[i % 8], pick(i % 8), cores, i + 1))
         if i == 0:
             ref |= {f"g{j}": p.grad.numpy().copy() for j, p in enumerate(model.parameters())}
             ref |= {k: b.numpy().copy() for k, b in model.named_buffers()}
@@ -376,7 +401,6 @@ def reject():
         ("aten.add.Tensor of integers", nn.Sequential(Next(), nn.Embedding(9, 4), nn.Flatten(), nn.Linear(64, 4)), ce, x.long()),
         ("scale_grad_by_freq", nn.Sequential(nn.Embedding(9, 4, scale_grad_by_freq=True), nn.Flatten(), nn.Linear(64, 4)), ce,
          x.long()),
-        ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
         ("mean: the model changes this tensor", Average(16, 4, False), ce, x),
         ("mean: the model changes this tensor", Average(16, 4, False, buffer=False), ce, x),

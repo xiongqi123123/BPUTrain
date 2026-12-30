@@ -7,7 +7,8 @@ PyTorch (int8 alone: cos down to 0.978 in the windows model, again depending on 
 predicts something else, if prefetch with the trainer changes a number, if bad input is accepted, or if running statistics
 are off by 0.3% (means: of the standard deviation) after the first step, or long after a few batches of huge inputs. With
 batch normalization, int8 alone moves small gradients to 0.95 and weights to 0.94 and 12%.
-A bias in front of it has no gradient; it must stay within 1% of where it was.
+A bias in front of it has no gradient; it must stay within 1% of where it was. Where a gradient is 0, weights may move
+in any way.
 """
 
 import os
@@ -59,8 +60,11 @@ def check(d):
                 g.append(cos(v - wd * w0[j] if slot else v, ref[f"g{j}"]))
             off = apart(t.state_dict(), ref)
     w1 = weights()
-    move = [cos(w1[j] - w0[j], ref[f"w{j}"] - w0[j]) for j in range(len(names))]
-    size = [norm(w1[j] - w0[j]) / max(norm(ref[f"w{j}"] - w0[j]), 1e-30) for j in range(len(names))]
+    # Where the gradient is 0, as for the bias of the keys in attention, PyTorch has rounding errors, and Adam makes steps
+    # of them as large as any other: those numbers do not count
+    live = [np.abs(ref[f"g{j}"]) >= 1e-6 * np.abs(ref[f"g{j}"]).max() for j in range(len(names))]
+    move = [cos((w1[j] - w0[j])[k], (ref[f"w{j}"] - w0[j])[k]) for j, k in enumerate(live)]
+    size = [norm((w1[j] - w0[j])[k]) / max(norm((ref[f"w{j}"] - w0[j])[k]), 1e-30) for j, k in enumerate(live)]
     err = np.abs(np.array(losses) - ref["losses"])
     idle = [norm(ref[f"w{j}"] - w0[j]) < 1e-4 * norm(w0[j]) for j in range(len(names))]
     still = all(norm(w1[j] - w0[j]) < 0.01 * norm(w0[j]) for j in range(len(names)) if idle[j])
@@ -98,6 +102,23 @@ def check(d):
     strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
     if "ids" in t.meta:
         strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
+    t.close()  # tasks of two trainers at once may be too many for the BPU
+    if "noise" in t.meta:  # the seed and the steps since the weights were loaded decide what is random, nothing else
+        runs = []
+        for seed, before in (0, 0), (0, 0), (0, 2), (1, 0):
+            u = bt.Trainer(d, seed)
+            with tempfile.TemporaryDirectory() as tmp:
+                u.save(f := os.path.join(tmp, "w.npz"))
+                for i in range(before):
+                    u.step(x[i], y(i), lr=lr)
+                u.load(f)  # always: where r is half a step of p, p and r may come back split in the other way
+            for i in range(3):
+                u.step(x[i], y(i), lr=lr)
+            runs.append(np.concatenate([v.ravel() for v in u.state_dict().values()]))
+            u.close()
+        equal = [np.array_equal(runs[0], r) for r in runs[1:]]
+        print(f"    same as the first run: a second {equal[0]}, after other steps {equal[1]}, with seed 1 {equal[2]}")
+        same = same and equal == [True, True, False]
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
     ok = ok and same and ahead and strict and still and off < 0.003

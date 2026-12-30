@@ -15,4 +15,4 @@ dependencies = ["numpy"]
 include = ["bputrain*"]
 
 [tool.setuptools.package-data]
-"bputrain.runtime" = ["runtime.cc"]
+"bputrain.runtime" = ["runtime.cc", "noise.h"]

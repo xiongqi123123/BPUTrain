@@ -99,7 +99,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `jobs`: number of compiler threads.
 - `loss_scale`: the BPU computes `loss_scale × loss` and divides again when it updates the weights and returns the loss, so the training is the same. f16 is inaccurate for gradients below 6e-5; a value like 1024 helps.
 
-**`bt.Trainer(path)`**, on the board
+**`bt.Trainer(path, seed=0)`**, on the board
 
 | Method | What it does |
 | --- | --- |
@@ -139,8 +139,8 @@ t.step(x, [target, weight], lr=0.01)
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Embedding`, `Flatten`, concatenation, splitting and slicing | |
-| Attention | `MultiheadAttention`, `TransformerEncoderLayer` and `TransformerDecoderLayer` (with `dropout=0`), `scaled_dot_product_attention`, or your own from `softmax` and matrix products | `Dropout` |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Embedding`, `Dropout`, `Dropout1d/2d`, `Flatten`, concatenation, splitting and slicing | |
+| Attention | `MultiheadAttention`, `TransformerEncoderLayer` and `TransformerDecoderLayer`, `scaled_dot_product_attention`, or your own from `softmax` and matrix products | |
 | Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |
 | Loss | `CrossEntropyLoss` (2–100 classes); your own, made of supported operators, also with `MSELoss` and `BCEWithLogitsLoss` (`reduction="sum"`) | |
@@ -150,6 +150,7 @@ t.step(x, [target, weight], lr=0.01)
 An unsupported operator is reported by name before compilation starts.
 
 - Of what a model changes by itself in training, only the statistics of BatchNorm are kept.
+- What `Dropout` drops depends on the seed in `Trainer(path, seed=0)` and the number of steps since the weights were loaded, so every training with the same seed gives the same result. For another one, or to go on from saved weights, change `seed`.
 - If `x` in `example` is `int32` or `int64`, it holds ids for `Embedding`, and `step` and `predict` take integers as well. Apart from looking them up, ids can only be compared with integers, as in a padding mask `x == 0`.
 
 The inputs of `BatchNorm` and `InstanceNorm` must stay within 4095 of their mean, or the results are wrong. Ordinary training does not get there.

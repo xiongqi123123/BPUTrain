@@ -12,18 +12,20 @@ F16 = np.float16
 
 def _library(target):
     src, so = os.path.join(HERE, "runtime.cc"), os.path.join(HERE, "libbputrain.so")
-    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+    newest = max(os.path.getmtime(os.path.join(HERE, f)) for f in ("runtime.cc", "noise.h"))
+    if not os.path.exists(so) or os.path.getmtime(so) < newest:
         subprocess.run(["g++", "-std=c++17", "-O3", "-Wall", "-shared", "-fPIC", src, "-o", so,
                         "-L/usr/hobot/lib", "-Wl,-rpath,/usr/hobot/lib", "-ldnn", "-lhbucp"], check=True)
     os.environ.setdefault("HB_DNN_USER_DEFINED_L2M_SIZES", ":".join([str(target.l2m)] * target.cores))
     lib = ctypes.CDLL(so)
     lib.bt_error.restype = ctypes.c_char_p
     lib.bt_open.restype = ctypes.c_void_p
-    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3
+    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3 + [
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int]
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
     many, one = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_float)
     lib.bt_fill.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many]
-    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many, one, one]
+    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, many, one, one] + [ctypes.c_uint64] * 2
     lib.bt_predict.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many]
     lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
@@ -38,12 +40,12 @@ class Session:
 
     _h = None
 
-    def __init__(self, path, target, offsets, cores, classes):
-        """classes: how many there are if the labels are class indices, otherwise 0."""
+    def __init__(self, path, target, offsets, cores, classes, noise=()):
+        """classes: how many there are if the labels are class indices, otherwise 0. noise: see masks in noise.h."""
         self._lib = _library(target)
         files = [os.path.join(path, f + ".hbm").encode() for f in ("grad", "update", "predict", "hold")]
-        self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores,
-                                    classes)
+        self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores, classes,
+                                    (ctypes.c_double * (2 * len(noise)))(*(v for part in noise for v in part)), len(noise))
         if not self._h:
             raise RuntimeError(self._lib.bt_error().decode())
 
@@ -51,11 +53,12 @@ class Session:
         """Put a batch into input buffer 0 or 1. x: float32 or, for ids, int32, the labels ys: float32 arrays."""
         self._call(self._lib.bt_fill, slot, x.ctypes.data, _pointers(ys))
 
-    def step(self, slot, lr, x=None, ys=()):
+    def step(self, slot, lr, x=None, ys=(), seed=0, step=0):
         """Train on this input buffer, or put x and ys there first: two calls would let another Python thread in between.
-        lr: a list of the numbers that update.hbm takes. Returns the loss summed over the batch."""
+        lr: a list of the numbers that update.hbm takes; seed and the number of the step decide what is random. Returns the
+        loss summed over the batch."""
         loss, at = ctypes.c_float(), None if x is None else x.ctypes.data
-        self._call(self._lib.bt_step, slot, at, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss)
+        self._call(self._lib.bt_step, slot, at, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss, seed, step)
         return loss.value
 
     def predict(self, x, shapes):

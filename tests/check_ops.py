@@ -126,6 +126,10 @@ CASES = {
     "max pool 3": lambda x, y, u, v: F.max_pool2d(x, 3, 2, 1) * y[..., ::2, ::2],
     "max pool 5": lambda x, y, u, v: F.max_pool2d(x, 5, 1, 2) * y,
     "max pool 5x3": lambda x, y, u, v: F.max_pool2d(x, (5, 3), (1, 2), (2, 1)) * y[..., :4],
+    "dropout": lambda x, y, u, v: F.dropout(x, 0.1) * y + F.dropout2d(y, 0.4) * F.dropout(x, 0.5),
+    "dropout 3-D": lambda x, y, u, v: F.dropout(u, 0.3) * v + F.dropout1d(v) + (F.dropout(u[:, :3, :3], 0.8) ** 2).sum(),
+    "drop path": lambda x, y, u, v: x * x.new_empty(4, 1, 1, 1).bernoulli_(0.8) / 0.8 + y,
+    "attention with dropout": lambda x, y, u, v: F.scaled_dot_product_attention(x, y, x * y, dropout_p=0.2),
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),
@@ -148,6 +152,7 @@ def check(name):
 
     from bputrain import compiler
     from bputrain.compiler.ops import lift, lower
+    from bputrain.compiler.dropout import draws
     from bputrain.compiler.ops.base import nchw, nhwc
     from bputrain.compiler.trace import record
     from bputrain.targets import TARGETS
@@ -165,7 +170,10 @@ def check(name):
 
     used = [i for i, r in enumerate(backward(xs, w, *ids)) if r.abs().max() > 0]  # the others would be constants
     graph = record(lambda *v: [backward(*v)[i] for i in used], xs, w, *ids)
-    want, inputs, converted = graph(xs, w, *ids), {f"i{i}": x for i, x in enumerate([*xs, w, *ids])}, []
+    inputs, converted, parts = {f"i{i}": x for i, x in enumerate([*xs, w, *ids])}, [], draws(graph)
+    if parts:
+        inputs["noise"] = torch.randint(-2**15, 2**15, (1, 1, sum(n for n, _ in parts)), dtype=torch.int16)
+    want = graph(*inputs.values())
 
     class Converted(Exception):
         pass
@@ -181,7 +189,8 @@ def check(name):
     except Converted:
         pass
     names = [i.name for i in converted[0].inputs]
-    out = converted[0].feed({k: x.numpy().astype(np.float16 if x.is_floating_point() else np.int32).reshape(lift(x.shape))
+    types = {torch.float32: np.float16, torch.int64: np.int32, torch.int16: np.int16}
+    out = converted[0].feed({k: x.numpy().astype(types[x.dtype]).reshape(lift(x.shape))
                              for k, x in inputs.items() if k in names})
     cos, off = [], 0
     for i, r in zip(used[1:], want[1:]):  # the loss may happen to be near 0

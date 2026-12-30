@@ -12,8 +12,9 @@ import os
 import numpy as np
 from hbdk4.compiler.ops import hbir
 
-from ..targets import FORMATS, TARGETS
+from ..targets import TARGETS
 from .build import build
+from .dropout import draws
 from .ops import lift, lower, nchw, nhwc, stored
 from .ops.base import const
 from .ops.math import f32
@@ -78,6 +79,7 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     stats = {f"{n}.{k}": model.get_buffer(f"{n}.{k}").clone() for n in keep for k in ("running_mean", "running_var")}
     counters = {f"{n}.num_batches_tracked": int(m.num_batches_tracked) for n, m in keep.items()}
     bwd, fwd, counts = trace(model, loss, x, ys)
+    noise = draws(bwd)
     if x.is_floating_point():
         given = dict(x=batch)
     elif count := words((bwd, fwd)):
@@ -96,7 +98,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     momentum = next((m.momentum for m in keep.values()), None)
 
     def grad(x, *rest):
-        loss, *rest = lower(bwd, [*split(rest[len(ys):]), *map(nhwc, (x, *rest[:len(ys)]))])
+        n = len(ys) + len(weights)
+        loss, *rest = lower(bwd, [*split(rest[len(ys):n]), *map(nhwc, (x, *rest[:len(ys)])), *rest[n:]])
         if idle := [n for n, g in zip(params, rest) if isinstance(g, np.ndarray)]:
             raise NotImplementedError(f"parameters that the loss does not depend on: {idle}")
         batch = rest[len(params):]
@@ -133,7 +136,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     sums = {"g": piece, "t": small} if stats else {"g": piece}
     whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each}}
     for graph, inputs, outputs in (
-        (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights},
+        (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights,
+                **({"noise": [1, 1, sum(n for n, _ in noise)]} if noise else {})},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
         (update, {"lr": [1, 1, optimizer.numbers], **{f"{k}core{c}": s for k, s in sums.items() for c in each}, **kinds},
          [k + "_n" for k in kinds] + ["done"]),
@@ -150,7 +154,9 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
             init[f"{kind}{i}"] = v.astype(np.float16)
             init[f"{rest}{i}"] = (v - init[f"{kind}{i}"]).astype(np.float16)
     np.savez(os.path.join(out, "init.npz"), **init)
-    meta = dict(format=FORMATS[optimizer.numbers - 1], target=TARGET, cores=cores,
+    if noise:
+        extra["noise"] = noise
+    meta = dict(format=9 if noise else 8 if optimizer.numbers > 1 else 7, target=TARGET, cores=cores,
                 params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,
                 slots=list(optimizer.slots), betas=optimizer.betas, **given, y=labels, outs=outs, scale=scale, **extra)

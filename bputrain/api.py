@@ -131,14 +131,16 @@ class Trainer:
 
     _session = None
 
-    def __init__(self, path):
+    def __init__(self, path, seed=0):
+        """seed: of the random numbers for Dropout, which are the same in every training with the same seed."""
         with open(os.path.join(path, "meta.json")) as f:
             self.meta = json.load(f)
         if (found := self.meta.get("format", 1)) not in FORMATS:
             raise RuntimeError(f"{path} has format {found}, this bputrain reads {FORMATS}: "
                                f"{'compile it again' if found < FORMATS[0] else 'it needs a newer one'}")
         self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"],
-                                self.meta["classes"] or 0)
+                                self.meta["classes"] or 0, self.meta.get("noise", ()))
+        self._seed = seed
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
                 self._session.write(k, init[k])
@@ -162,7 +164,7 @@ class Trainer:
             slot = ready[0] if ready else 1 - self._last  # never the one being filled
             self._ready[slot], self._running = (), slot
         try:
-            loss = self._session.step(slot, lr, *(() if ready else self._inputs(data)))
+            loss = self._session.step(slot, lr, *(() if ready else self._inputs(data)), seed=self._seed, step=steps)
         finally:
             self._running = None
         self._steps, self._counters = steps, {k: n + 1 for k, n in self._counters.items()}
