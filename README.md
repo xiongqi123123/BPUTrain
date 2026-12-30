@@ -140,7 +140,7 @@ t.step(x, [target, weight], lr=0.01)
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Embedding`、`Dropout`、`Dropout1d/2d`、`Flatten`、拼接、切分和切片 | |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d` 和 `AvgPool2d`（不含 `ceil_mode`）、全局平均池化、`ZeroPad2d`、最近邻 `Upsample`（整数倍）、`Embedding`、`Dropout`、`Dropout1d/2d`、`Flatten`、拼接、切分和切片 | |
 | 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | |
 | 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |

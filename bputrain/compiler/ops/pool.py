@@ -2,6 +2,7 @@
 
 from functools import reduce
 
+import numpy as np
 from hbdk4.compiler.ops import hbir
 
 from .base import const, op
@@ -47,3 +48,39 @@ def max_pool_backward(n, d, x, kernel, stride, padding, dilation, ceil, _):
     # the first maximum of a window is in the first row whose own maximum is the largest: find the row, then the place in it
     row = (1, kw), (1, sw), (0, pw), (1, dw)
     return _backward(_backward(d, _max(x, *row), (kh, 1), (sh, 1), (ph, 0), (dh, 1)), x, *row)
+
+
+def _passes(kernel, stride, padding, _):
+    """A sum over windows as one over their rows, then one over the columns of those: kh + kw numbers each, not kh * kw."""
+    (kh, kw), (sh, sw), (ph, pw) = kernel, stride, padding
+    return ((kh, 1), (sh, 1), (ph, 0), (1, 1)), ((1, kw), (1, sw), (0, pw), (1, 1))
+
+
+def _weight(x, window, include, divisor):
+    """What the sum over a window is multiplied with. Without include, the windows at the edges have fewer pixels."""
+    size, (kernel, stride, padding, _) = x.type.shape[1:3], window
+    if divisor or include:
+        return const(1 / (divisor or kernel[0] * kernel[1]))
+    count = [[min(h, s * i - p + k) - max(0, s * i - p) for i in range(m)]
+             for h, k, s, p, m in zip(size, kernel, stride, padding, forward(size, *window)[1])]
+    return const(1 / np.outer(*count)[None, None])
+
+
+@op("aten.avg_pool2d.default", node=True)
+def avg_pool(n, x, kernel, stride=(), padding=(0,), ceil=False, include=True, divisor=None):
+    window = _window(n, x, kernel, stride, padding, ceil=ceil)
+    y = x
+    for one in _passes(*window):
+        y = reduce(hbir.add, shifted(y, *forward(y.type.shape[1:3], *one), one[1]))
+    return hbir.mul(y, _weight(x, window, include, divisor))  # avg_pool of f16 would run on the CPU
+
+
+@op("aten.avg_pool2d_backward.default", node=True)
+def avg_pool_backward(n, d, x, kernel, stride, padding, ceil, include, divisor):
+    window = _window(n, x, kernel, stride, padding, ceil=ceil)
+    d = hbir.mul(d, _weight(x, window, include, divisor))
+    rows, columns = _passes(*window)
+    size = x.type.shape[1:3]
+    for one, size in (columns, (d.type.shape[1], size[1])), (rows, size):
+        d = backward(size, *one, lambda _, at, part: reduce(hbir.add, shifted(d, at, part)))
+    return d

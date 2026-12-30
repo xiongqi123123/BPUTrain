@@ -57,6 +57,13 @@ def cnn(channels, size, classes):
     return nn.Sequential(*m, nn.Flatten(), nn.Linear(channels[-1] * (size >> len(channels) - 1) ** 2, classes))
 
 
+def pools():
+    return nn.Sequential(
+        nn.Conv2d(3, 16, 3, padding=1), nn.ReLU(), nn.AvgPool2d(3, 2, 1, count_include_pad=False),
+        nn.ZeroPad2d((1, 2, 2, 1)), nn.Conv2d(16, 32, 3), nn.ReLU(), nn.AvgPool2d(3, 1), nn.ZeroPad2d(-1), nn.AvgPool2d(2),
+        nn.Flatten(), nn.Linear(128, 10))
+
+
 class Kernels(nn.Module):  # other kernel sizes and paddings, no bias, a skip connection between images, a 4-D constant
     def __init__(self):
         super().__init__()
@@ -246,6 +253,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "conv": (lambda: cnn((1, 8, 16), 16, 10), (1, 16, 16), 32, 10, 0.9),
     "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
     "windows": (windows, (3, 32, 32), 32, 10, 0.9),
+    "pools": (pools, (3, 16, 16), 32, 10, 0.9),
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
     "large": (lambda: cnn((1, 8, 16), 136, 10), (1, 136, 136), 8, 10, ("SGD", dict(momentum=0.9, lr=0.003))),  # > 128 * 128 pixels
     "norm": (norm, (784,), 128, 10, 0.9),

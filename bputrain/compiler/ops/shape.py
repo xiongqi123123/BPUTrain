@@ -140,6 +140,18 @@ def _place(d, at, size, start, step=1):
     return hbir.pad(d, begin=before, end=after, padValue=0.0) if before[at] or after[at] else d
 
 
+@op("aten.constant_pad_nd.default", node=True)
+def pad(n, x, by, fill=0.0):
+    """by: how much before and after the last dimension, then the one before it... Less than 0 cuts, as the gradient does."""
+    rank, sides = len(_shape(n)), [[0] * len(x.type.shape) for _ in range(2)]
+    for i, k in enumerate(by):
+        sides[i % 2][axis(rank - 1 - i // 2, rank)] = k
+    if min(by) < 0:
+        x = hbir.slice(x, begin=[max(0, -k) for k in sides[0]], end=[s + min(0, k) for s, k in zip(x.type.shape, sides[1])],
+                       step=[1] * len(sides[0]))
+    return hbir.pad(x, *([max(0, k) for k in s] for s in sides), padValue=float(fill)) if max(by) > 0 else x
+
+
 @op("aten.slice_backward.default", node=True)
 def cut_backward(n, d, sizes, dim, start, end, step):
     return _place(d, axis(dim, len(sizes)), sizes[dim], slice(start, end, step).indices(sizes[dim])[0], step)

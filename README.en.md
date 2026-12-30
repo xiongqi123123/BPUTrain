@@ -140,7 +140,7 @@ t.step(x, [target, weight], lr=0.01)
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d`, global average pooling, nearest `Upsample` (whole factors), `Embedding`, `Dropout`, `Dropout1d/2d`, `Flatten`, concatenation, splitting and slicing | |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `BatchNorm1d/2d`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNorm`, `MaxPool2d` and `AvgPool2d` (without `ceil_mode`), global average pooling, `ZeroPad2d`, nearest `Upsample` (whole factors), `Embedding`, `Dropout`, `Dropout1d/2d`, `Flatten`, concatenation, splitting and slicing | |
 | Attention | `MultiheadAttention`, `TransformerEncoderLayer` and `TransformerDecoderLayer`, `scaled_dot_product_attention`, or your own from `softmax` and matrix products | |
 | Activations | `ReLU`, `LeakyReLU`, `ReLU6`, `GELU`, `SiLU`, `Mish`, `ELU`, `SELU`, `Tanh`, `Sigmoid`, `Hardswish`, `Hardsigmoid`, `Softplus` and others | |
 | Elementwise | arithmetic (e.g. residual connections), `exp`, `log`, `sqrt`, any power up to 8, `sin` and `cos` (of inputs within ±10), `erf`, `min`/`max`, `where` and others | |

@@ -130,6 +130,15 @@ CASES = {
     "dropout 3-D": lambda x, y, u, v: F.dropout(u, 0.3) * v + F.dropout1d(v) + (F.dropout(u[:, :3, :3], 0.8) ** 2).sum(),
     "drop path": lambda x, y, u, v: x * x.new_empty(4, 1, 1, 1).bernoulli_(0.8) / 0.8 + y,
     "attention with dropout": lambda x, y, u, v: F.scaled_dot_product_attention(x, y, x * y, dropout_p=0.2),
+    "avg pool": lambda x, y, u, v: F.avg_pool2d(x, 2) ** 2 + F.avg_pool2d(y, 1, 2) * F.avg_pool2d(y, 2, divisor_override=3),
+    "avg pool 3": lambda x, y, u, v: F.avg_pool2d(x, 3, 2, 1) * F.avg_pool2d(y, 3, 2, 1, count_include_pad=False),
+    "avg pool 5x3": lambda x, y, u, v: F.avg_pool2d(x, (5, 3), (1, 2), (2, 1), count_include_pad=False) * F.avg_pool2d(
+        y[..., :7], (5, 3), (1, 2), (2, 1)),
+    "avg pool 1-D": lambda x, y, u, v: F.avg_pool1d(u, 3, 2, 1) * F.adaptive_avg_pool1d(v, 1),
+    "pad": lambda x, y, u, v: F.pad(x, (1, 2, 0, 3), value=0.5) ** 2 * F.pad(y, (3, 0, 4, -1)),
+    "pad channels": lambda x, y, u, v: F.pad(x, (0, 0, 0, 0, 2, 1)) ** 2 + F.pad(y, (0, 0, 0, 0, -1, 4, 0, 0)) * 2,
+    "pad 3-D": lambda x, y, u, v: F.pad(u, (2, -1), value=-1.0) ** 2 + F.pad(v, (1, 0, -3, 3)) * F.pad(
+        u, (0, 1, 3, -3, 1, -1)),
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),
     "sum": lambda x, y, u, v: x**2 + x * ((y**2).sum() * 0.01 - x.sum() / 8 + 1),
