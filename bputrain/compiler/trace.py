@@ -87,6 +87,15 @@ def norms(model):
     return found
 
 
+def words(graphs):
+    """How many ids the smallest nn.Embedding has that x of the model goes into; None if there is none."""
+    def given(n):
+        return n.op == "placeholder" or any(map(given, n.all_input_nodes))
+
+    return min((n.args[0].meta["val"].shape[0] for g in graphs for n in g.graph.nodes
+                if str(n.target) == "aten.embedding.default" and given(n.args[1])), default=None)
+
+
 def _held(model):
     """The buffers of a model and the tensors that are plain attributes of its modules, by name."""
     return {f"{n}.{k}".lstrip("."): v for n, m in model.named_modules() for k, v in {**vars(m), **m._buffers}.items()

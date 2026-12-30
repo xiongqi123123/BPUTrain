@@ -8,9 +8,10 @@ its share of the batch, then update on its share of the parameters:
   hold.hbm      every state and gradient array            ->  held (unused): run once, see Trainer in runtime.cc
   init.npz      p*, r*, b*, e* before the first step
   meta.json     format, target, cores, params and stats (name and shape), counters (steps so far), offsets, slots,
-                betas (Adam), x (shape), y and outs (shapes), single (is y, are outs one array instead of a list),
-                classes (for class indices as y, otherwise null), scale (times loss: what step returns)
-x, y*, lr and out* are f16 as well, loss is f32. lr may hold several numbers.
+                betas (Adam), x (shape; ids instead if x holds integers below words, for nn.Embedding), y and outs (shapes),
+                single (is y, are outs one array instead of a list), classes (for class indices as y, otherwise null),
+                scale (times loss: what step returns)
+x (int32 for ids), y*, lr and out* are f16 as well, loss is f32. lr may hold several numbers.
 State, all f16: p weights, r what rounding has dropped from them so far, one letter per slot of the optimizer, e.g. v for
 momentum, and for models with batch normalization b its running means and variances and e what rounding has dropped from b.
 Each is one array with all tensors in a row, tensor i from offsets[i] on, and so are g, the gradients of a core, and t, the

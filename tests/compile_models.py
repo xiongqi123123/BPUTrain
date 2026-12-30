@@ -131,6 +131,19 @@ class Transformer(nn.Module):  # of a sequence of 12 vectors; the first layer no
         return self.out(self.norm(self.layers(self.inp(x) + self.pos)).mean(1))
 
 
+class Words(nn.Module):  # sequences of ids, 0 where they have ended
+    words = 3000
+
+    def __init__(self):
+        super().__init__()
+        self.inp, self.pos = nn.Embedding(3000, 32, padding_idx=0), nn.Embedding(12, 32)
+        self.layer, self.out = nn.TransformerEncoderLayer(32, 4, 64, 0.0, batch_first=True), nn.Linear(32, 5)
+
+    def forward(self, x):
+        y = self.layer(self.inp(x) + self.pos(torch.arange(12)), src_key_padding_mask=x == 0)
+        return self.out(y.masked_fill((x == 0)[..., None], 0).sum(1) / 12)
+
+
 class Shapes(nn.Module):  # what moves elements around, also in 5 dimensions
     def __init__(self):
         super().__init__()
@@ -234,6 +247,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "functions": (Functions, (100,), 64, 5, 0.9),
     "activations": (Activations, (100,), 64, 5, 0.9),
     "transformer": (Transformer, (12, 16), 64, 5, ("SGD", dict(momentum=0.9))),
+    "words": (Words, (12,), 64, 5, ("SGD", dict(momentum=0.9))),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "boxes": (Boxes, (100,), 64, None, 0.9),  # None: labels and loss of its own, the labels a list of 3
     "scales": (Scales, (3, 16, 16), 64, None, 0.9),
@@ -263,7 +277,9 @@ def check(name, out, jobs):
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
-    y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes or 1)).argmax(-1)  # learnable labels
+    if hasattr(model, "words"):  # often the same ones, as in a language
+        x = (model.words ** torch.rand(8, batch, *shape)).long() * (torch.arange(shape[0]) < torch.randint(2, 13, (8, batch, 1)))
+    y = (x.flatten(2).float() @ torch.randn(int(np.prod(shape)), classes or 1)).argmax(-1)  # learnable labels
     if name == "late":
         y[:] = 0
     loss, more, total = nn.CrossEntropyLoss(), {}, lambda out, y: nn.functional.cross_entropy(out, y, reduction="sum") / batch
@@ -272,7 +288,7 @@ def check(name, out, jobs):
     pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
     bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(**args), example=(x[0], pick(0)), out=d, jobs=jobs, **more)
 
-    ref = dict(x=x.numpy().astype(np.float16), lr=lr, wd=args.get("weight_decay", 0.0))
+    ref = dict(x=x.numpy().astype(np.float16) if x.is_floating_point() else x.numpy(), lr=lr, wd=args.get("weight_decay", 0.0))
     ref |= {f"y{i}": v.numpy() for i, v in enumerate(y if isinstance(y, list) else [y])}
     ref |= {f"out{i}": v.detach().numpy() for i, v in enumerate(tree_leaves(model.eval()(x[0])))}
     model.train()
@@ -294,6 +310,11 @@ def check(name, out, jobs):
 class Idle(nn.Linear):  # does not use its bias
     def forward(self, x):
         return x @ self.weight.t()
+
+
+class Next(nn.Module):  # other ids than x
+    def forward(self, x):
+        return x + 1
 
 
 def mean_of_some(out, y):  # looks like a sum for labels of 0
@@ -349,6 +370,10 @@ def reject():
          x.reshape(8, 1, 4, 4)),
         ("x ** 12", Power(16, 4), ce, x),
         ("elu.default with (1000000.0", nn.Sequential(nn.Linear(16, 4), nn.ELU(1e6)), ce, x),
+        ("same dtype", Idle(16, 4), ce, x.long()),
+        ("aten.add.Tensor of integers", nn.Sequential(Next(), nn.Embedding(9, 4), nn.Flatten(), nn.Linear(64, 4)), ce, x.long()),
+        ("scale_grad_by_freq", nn.Sequential(nn.Embedding(9, 4, scale_grad_by_freq=True), nn.Flatten(), nn.Linear(64, 4)), ce,
+         x.long()),
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
         ("mean: the model changes this tensor", Average(16, 4, False), ce, x),

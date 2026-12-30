@@ -20,7 +20,8 @@ channel = torch.arange(1.0, 7)[:, None, None] / 4  # another number for each of 
 # images as wide as they have channels: numbers that end up in the wrong dimension are no error there, but change the result
 square = lambda f: lambda x, y, u, v: f(x[..., :6], y[..., :6], channel)
 compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
-CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5)
+# functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5), and maybe ids (4,7), integers below 3072
+CASES = {
     "sigmoid": lambda x, y, u, v: x.sigmoid() + y,
     "silu": lambda x, y, u, v: F.silu(x),
     "softplus": lambda x, y, u, v: F.softplus(u * 3) ** 2 + F.softplus(v, 2),
@@ -78,6 +79,14 @@ CASES = {  # functions of x and y (4,6,8,8), both with many equal numbers, u and
     "rms_norm": lambda x, y, u, v: F.rms_norm(u, [5], v[0, 0]) * v + F.rms_norm(v * 700, [24, 5]) * u,
     "instance_norm": lambda x, y, u, v: F.instance_norm(x * 3, weight=u[0, :6, 0], bias=v[0, :6, 0]) * y,
     "amax": lambda x, y, u, v: x.amax((2, 3)) * y[:, :, 0, 0] + ((u * v).amax(1, True) * u).sum(),
+    "embedding": lambda x, y, u, v, ids: F.embedding(ids, torch.cat([x, y]).view(3072, 1), 2049) * u[:, :7] + F.embedding(
+        ids[:1, :1], y.view(1536, 1).repeat(2, 1)),
+    "embedding 4-D": lambda x, y, u, v, ids: F.embedding(ids.view(4, 1, 7)[..., 1:], torch.cat([x, y]).view(1536, 2).repeat(
+        2, 1)) * x[:, :2, :6, :2],
+    "embedding of constants": lambda x, y, u, v: F.embedding(torch.arange(24) % 7, u[0], 3) * v + F.embedding(few[:1], v[0]) + (
+        F.embedding(few[2:, None], v[1]).sum(0)),
+    "ids": lambda x, y, u, v, ids: u[:, :7].masked_fill(ids[..., None] == 2049, 2) * (ids.t()[:4, :1, None] > 2048) + (
+        v[:, :7] * (ids != ids[:, :1])[..., None]),
     "bmm": lambda x, y, u, v: u @ v.transpose(1, 2),
     "matmul 4-D": lambda x, y, u, v: x @ y + (x @ x.transpose(-2, -1)) * 0.1,
     "attention": lambda x, y, u, v: F.scaled_dot_product_attention(x, y, x * y),
@@ -144,15 +153,16 @@ def check(name):
     torch.set_num_threads(1)  # many of these run at once
     torch.manual_seed(0)
     xs = [torch.randn(4, 6, 8, 8).mul(4).round() / 4 for _ in "xy"] + [torch.randn(4, 24, 5).half().float() for _ in "uv"]
-    w = torch.randn(f(*xs).shape).half().float()
+    ids = [torch.randint(2040, 2060, (4, 7))] if f.__code__.co_argcount == 5 else []
+    w = torch.randn(f(*xs, *ids).shape).half().float()
 
-    def backward(xs, w):
-        grads, value = grad_and_value(lambda xs: (f(*xs) * w).sum())(xs)
+    def backward(xs, w, *ids):
+        grads, value = grad_and_value(lambda xs: (f(*xs, *ids) * w).sum())(xs)
         return [value, *grads]
 
-    used = [i for i, r in enumerate(backward(xs, w)) if r.abs().max() > 0]  # the others would be constants
-    graph = record(lambda *v: [backward(*v)[i] for i in used], xs, w)
-    want, inputs, converted = graph(xs, w), {f"i{i}": x for i, x in enumerate([*xs, w])}, []
+    used = [i for i, r in enumerate(backward(xs, w, *ids)) if r.abs().max() > 0]  # the others would be constants
+    graph = record(lambda *v: [backward(*v)[i] for i in used], xs, w, *ids)
+    want, inputs, converted = graph(xs, w, *ids), {f"i{i}": x for i, x in enumerate([*xs, w, *ids])}, []
 
     class Converted(Exception):
         pass
@@ -164,11 +174,12 @@ def check(name):
     build.compile = stop
     try:
         build.build(lambda *v: tuple(map(nchw, lower(graph, map(nhwc, v)))), {k: lift(x.shape) for k, x in inputs.items()},
-                    [f"o{i}" for i in used], "", TARGETS[compiler.TARGET], 1)
+                    [f"o{i}" for i in used], "", TARGETS[compiler.TARGET], 1, ("i5",))
     except Converted:
         pass
     names = [i.name for i in converted[0].inputs]
-    out = converted[0].feed({k: x.numpy().astype(np.float16).reshape(lift(x.shape)) for k, x in inputs.items() if k in names})
+    out = converted[0].feed({k: x.numpy().astype(np.float16 if x.is_floating_point() else np.int32).reshape(lift(x.shape))
+                             for k, x in inputs.items() if k in names})
     cos, off = [], 0
     for i, r in zip(used[1:], want[1:]):  # the loss may happen to be near 0
         a, b = np.asarray(out[f"o{i}"], np.float64).ravel(), r.double().numpy().ravel()

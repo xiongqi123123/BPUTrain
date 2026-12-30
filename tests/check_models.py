@@ -84,6 +84,8 @@ def check(d):
     bad = np.full(ys[0][0].shape, t.meta["classes"] or 5000)
     strict = raises(t.step, x[0], bad if t.meta["single"]["y"] else [bad, *y(0)[1:]], lr=lr)
     strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
+    if "ids" in t.meta:
+        strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
     ok = ok and same and strict and still and max(off, default=0) < 0.003

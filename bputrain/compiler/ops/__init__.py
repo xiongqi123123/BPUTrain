@@ -20,7 +20,7 @@ import pkgutil
 import torch
 from torch.fx.node import map_arg
 
-from .base import OPS, lift, nchw, nhwc, stored, value
+from .base import OPS, integers, lift, nchw, nhwc, stored, value
 
 __all__ = ["lift", "lower", "nchw", "nhwc", "stored"]
 
@@ -29,6 +29,9 @@ for _file in pkgutil.iter_modules(__path__):
 
 T, *SAME = (f"aten.{n}.default" for n in ("t", "detach", "lift_fresh_copy", "clone"))
 FILLED = {"aten.ones_like.default": torch.ones, "aten.zeros_like.default": torch.zeros, "aten.empty_like.default": torch.zeros}
+# what x may go into if it holds integers
+WITH_INTEGERS = {"embedding", "embedding_dense_backward", "view", "_unsafe_view", "reshape", "squeeze", "unsqueeze", "expand",
+                 "repeat", "permute", "transpose", "t", "slice", "select", "split", "unbind", "eq", "ne", "gt", "ge", "lt", "le"}
 IGNORED = {"dtype", "layout", "device", "pin_memory", "memory_format"}  # all numbers are f16
 
 
@@ -67,6 +70,8 @@ def lower(gm, values):
         elif n in fixed:
             v = n.target(*map_arg(n.args, lambda a: a.meta["bpu"]), **n.kwargs)
         else:
+            if any(integers(a.meta["bpu"]) for a in n.all_input_nodes) and name.split(".")[1] not in WITH_INTEGERS:
+                raise NotImplementedError(f"{name} of integers: they can only be compared or go into nn.Embedding")
             f, node = OPS[name]
             args, kwargs = map_arg(n.args, value), {k: v for k, v in n.kwargs.items() if k not in IGNORED}
             if kwargs.keys() - inspect.signature(f).parameters.keys():

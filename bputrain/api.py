@@ -4,7 +4,7 @@
     bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=0.9), example=(x, y), out="mnist_train")
 
     t = bt.Trainer("mnist_train")
-    loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats, y: as in example; the shapes are fixed by bt.compile
+    loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats or ids, y: as in example; bt.compile has fixed the shapes
     for x, y in bt.prefetch(batches):       # prepares the next batch while the BPU works
         loss = t.step(x, y, lr=0.1)
     logits = t.predict(x)           # what the model returns, for any number of samples
@@ -30,8 +30,9 @@ from .targets import FORMAT, TARGETS
 def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
 
-    Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. The cores of
-    the BPU share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600. Each core
+    Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. If x is a tensor
+    of int32 or int64, x are ids for nn.Embedding layers of the model; otherwise it becomes floats. The cores of the BPU
+    share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600. Each core
     normalizes its own share, so batch normalization works as in PyTorch with one process per GPU.
 
     loss is nn.CrossEntropyLoss() or any loss(output, y): output is what the model returns in training, y one tensor or a
@@ -50,7 +51,8 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
         raise NotImplementedError(f"optimizer {optimizer}: use one of bputrain, such as bt.SGD or bt.Adam")
     if frozen := [n for n, p in model.named_parameters() if not p.requires_grad]:
         raise NotImplementedError(f"frozen parameters are not supported: {frozen}")
-    model, x, y = copy.deepcopy(model).float().cpu(), example[0].detach().float().cpu(), example[1]
+    model, x, y = copy.deepcopy(model).float().cpu(), example[0].detach().cpu(), example[1]
+    x = x.long() if x.dtype in (torch.int32, torch.int64) else x.float()
     with torch.no_grad():
         output, outs = copy.deepcopy(model).train()(x), model.eval()(x)
     single = {"y": isinstance(y, torch.Tensor), "outs": isinstance(outs, torch.Tensor)}
@@ -134,8 +136,8 @@ class Trainer:
 
     def step(self, x, y, lr):
         """One training step; returns the loss before it. y: one array or a list of them, as in the example for compile()."""
-        x, ys = np.ascontiguousarray(x, np.float32), [np.asarray(v) for v in ([y] if self.meta["single"]["y"] else y)]
-        got, want = [list(v.shape) for v in (x, *ys)], [self.meta["x"], *self.meta["y"]]
+        x, ys = self._input(x), [np.asarray(v) for v in ([y] if self.meta["single"]["y"] else y)]
+        got, want = [list(v.shape) for v in (x, *ys)], [self.meta.get("ids") or self.meta["x"], *self.meta["y"]]
         if got != want:
             raise ValueError(f"expected x {want[0]} and y {want[1:]}, got x {got[0]} and y {got[1:]}")
         for v in ys:
@@ -154,7 +156,7 @@ class Trainer:
 
     def predict(self, x):
         """What the model returns in evaluation, e.g. logits, for any number of samples."""
-        x, (batch, *shape) = np.ascontiguousarray(x, np.float32), self.meta["x"]
+        x, (batch, *shape) = self._input(x), self.meta.get("ids") or self.meta["x"]
         if list(x.shape[1:]) != shape:
             raise ValueError(f"expected x [any, {', '.join(map(str, shape))}], got {list(x.shape)}")
         outs = [np.empty((len(x), *s[1:]), np.float32) for s in self.meta["outs"]]
@@ -162,10 +164,19 @@ class Trainer:
             part = x[i:i + batch]
             n = len(part)
             if n < batch:
-                part = np.concatenate([part, np.zeros([batch - n, *shape], np.float32)])
+                part = np.concatenate([part, np.zeros([batch - n, *shape], x.dtype)])
             for out, new in zip(outs, self._session.predict(part, self.meta["outs"])):
                 out[i:i + n] = new[:n]
         return outs[0] if self.meta["single"]["outs"] else outs
+
+    def _input(self, x):
+        """x as an array of the numbers that the BPU takes."""
+        if "ids" not in self.meta:
+            return np.ascontiguousarray(x, np.float32)
+        x, end = np.asarray(x), self.meta["words"]
+        if x.dtype.kind not in "iu" or x.min() < 0 or x.max() >= end:
+            raise ValueError(f"x must hold integers from 0 to {end - 1}, got {x.dtype} from {x.min()} to {x.max()}")
+        return np.ascontiguousarray(x, np.int32)
 
     def state_dict(self):
         """float32 weights and running statistics as numpy arrays, keyed and shaped like model.state_dict()."""

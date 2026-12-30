@@ -9,12 +9,13 @@ from hbdk4.compiler.extra_apis import llm_convert
 from hbdk4.compiler.utils import default
 
 
-def build(graph, inputs, outputs, path, target, jobs):
-    """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, all f16; outputs: names."""
+def build(graph, inputs, outputs, path, target, jobs, integers=()):
+    """Compile graph(*inputs) -> outputs for one core. inputs: name -> shape, f16 or, if among integers, int32; outputs:
+    names."""
     if not default.handler.attached:  # by the last build, see below; without it hbdk4 prints errors, but goes on
         default.handler = default.default_context.attach_diagnostic_handler(default.callback)
-    m = leap.leap_export(graph, *[leap.TensorType(list(s), leap.float16) for s in inputs.values()],
-                         name=os.path.basename(path)[:-4]).module
+    types = [leap.TensorType(list(s), leap.int32 if k in integers else leap.float16) for k, s in inputs.items()]
+    m = leap.leap_export(graph, *types, name=os.path.basename(path)[:-4]).module
     for a, k in zip(m[0].inputs, inputs):
         a.name = k
     for a, k in zip(m[0].outputs, outputs):

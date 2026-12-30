@@ -139,8 +139,8 @@ t.step(x, [target, weight], lr=0.01)
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Flatten`、拼接、切分和切片 | |
-| 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`（`dropout=0`）、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | `Embedding`、`Dropout` |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`LayerNorm`、`GroupNorm`、`InstanceNorm`、`RMSNorm`、`MaxPool2d`、全局平均池化、最近邻 `Upsample`（整数倍）、`Embedding`、`Flatten`、拼接、切分和切片 | |
+| 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`（`dropout=0`）、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | `Dropout` |
 | 激活函数 | `ReLU`、`LeakyReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
 | 损失 | `CrossEntropyLoss`（2–100 类）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
@@ -148,6 +148,9 @@ t.step(x, [target, weight], lr=0.01)
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。
+
+- 模型在训练中自己改的状态，只有 BatchNorm 的统计量会保留。
+- `example` 的 `x` 是 `int32` 或 `int64` 时，`x` 就是 `Embedding` 的编号，`step` 和 `predict` 也传整数。编号除了查表，只能和整数比较，例如填充掩码 `x == 0`。
 
 已知问题：`BatchNorm` 和 `InstanceNorm` 的输入减去均值后，绝对值超过 255 时会算错，正在修复。正常训练一般到不了这么大。
 

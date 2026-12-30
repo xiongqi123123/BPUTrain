@@ -19,7 +19,7 @@ from .ops.base import const
 from .ops.math import f32
 from .ops.norm import variance
 from .optim import Optimizer, apply, carry
-from .trace import cross_entropy, norms, trace
+from .trace import cross_entropy, norms, trace, words
 
 __all__ = ["Optimizer", "cross_entropy", "write_package"]
 
@@ -66,7 +66,8 @@ def together(shapes):
 
 
 def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra):
-    """Compile training steps and prediction for model on batches shaped like x and the labels ys into directory out.
+    """Compile training steps and prediction for model on batches like x, which holds floats or the ids of an nn.Embedding,
+    and the labels ys into directory out.
     loss(output, ys) is a sum over the batch, scale * loss what the user wants to minimize; outs: shapes that the model
     returns in evaluation; extra: only for meta.json."""
     target, batch = TARGETS[TARGET], list(x.shape)
@@ -77,6 +78,12 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     stats = {f"{n}.{k}": model.get_buffer(f"{n}.{k}").clone() for n in keep for k in ("running_mean", "running_var")}
     counters = {f"{n}.num_batches_tracked": int(m.num_batches_tracked) for n, m in keep.items()}
     bwd, fwd, counts = trace(model, loss, x, ys)
+    if x.is_floating_point():
+        given = dict(x=batch)
+    elif count := words((bwd, fwd)):
+        given = dict(ids=batch, words=count)
+    else:
+        raise NotImplementedError("example x holds integers, but the model has no nn.Embedding that takes them")
     offsets, piece = layout([p.shape for p in params.values()], cores)
     more, small = layout([s.shape for s in stats.values()], cores)
     seen, split, join = together([p.shape for p in params.values()])
@@ -131,7 +138,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
         (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
     ):
-        build(graph, inputs, outputs, os.path.join(out, graph.__name__ + ".hbm"), target, jobs)
+        build(graph, inputs, outputs, os.path.join(out, graph.__name__ + ".hbm"), target, jobs,
+              () if "x" in given else ("x",))
 
     init = {}
     for (kind, rest), tensors, first in ((("p", "r"), params, 0), (("b", "e"), stats, len(params))):
@@ -142,6 +150,6 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     np.savez(os.path.join(out, "init.npz"), **init)
     meta = dict(format=FORMAT, target=TARGET, cores=cores, params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,
-                slots=list(optimizer.slots), betas=optimizer.betas, x=batch, y=labels, outs=outs, scale=scale, **extra)
+                slots=list(optimizer.slots), betas=optimizer.betas, **given, y=labels, outs=outs, scale=scale, **extra)
     with open(os.path.join(out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)

@@ -17,14 +17,13 @@ def _library(target):
                         "-L/usr/hobot/lib", "-Wl,-rpath,/usr/hobot/lib", "-ldnn", "-lhbucp"], check=True)
     os.environ.setdefault("HB_DNN_USER_DEFINED_L2M_SIZES", ":".join([str(target.l2m)] * target.cores))
     lib = ctypes.CDLL(so)
-    f32 = np.ctypeslib.ndpointer(np.float32, flags="C")
     lib.bt_error.restype = ctypes.c_char_p
     lib.bt_open.restype = ctypes.c_void_p
     lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.c_int] * 3
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
     many, one = ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_float)
-    lib.bt_step.argtypes = [ctypes.c_void_p, f32, many, one, one]
-    lib.bt_predict.argtypes = [ctypes.c_void_p, f32, many]
+    lib.bt_step.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many, one, one]
+    lib.bt_predict.argtypes = [ctypes.c_void_p, ctypes.c_void_p, many]
     lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
 
@@ -48,16 +47,16 @@ class Session:
             raise RuntimeError(self._lib.bt_error().decode())
 
     def step(self, x, ys, lr):
-        """x and the labels ys: float32 arrays, lr: a list of the numbers that update.hbm takes. Returns the loss summed over
-        the batch."""
+        """x: float32 or, for ids, int32, the labels ys: float32 arrays, lr: a list of the numbers that update.hbm takes.
+        Returns the loss summed over the batch."""
         loss = ctypes.c_float()
-        self._check(self._lib.bt_step(self._h, x, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss))
+        self._check(self._lib.bt_step(self._h, x.ctypes.data, _pointers(ys), (ctypes.c_float * len(lr))(*lr), loss))
         return loss.value
 
     def predict(self, x, shapes):
         """x: exactly one batch. Returns arrays of these shapes."""
         outs = [np.empty(s, np.float32) for s in shapes]
-        self._check(self._lib.bt_predict(self._h, x, _pointers(outs)))
+        self._check(self._lib.bt_predict(self._h, x.ctypes.data, _pointers(outs)))
         return outs
 
     def read(self, name, shape):

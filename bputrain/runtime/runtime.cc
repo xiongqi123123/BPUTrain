@@ -54,7 +54,8 @@ struct Model {
   int64_t size(const std::string &name) const {
     const auto &p = prop.at(name);
     int64_t bytes = p.tensorType == HB_DNN_TENSOR_TYPE_F16 ? 2 : 4;
-    if (p.tensorType != HB_DNN_TENSOR_TYPE_F16 && p.tensorType != HB_DNN_TENSOR_TYPE_F32)
+    if (p.tensorType != HB_DNN_TENSOR_TYPE_F16 && p.tensorType != HB_DNN_TENSOR_TYPE_F32 &&
+        p.tensorType != HB_DNN_TENSOR_TYPE_S32)
       throw std::runtime_error(name + ": unexpected data type " + std::to_string(p.tensorType));
     for (int d = p.validShape.numDimensions - 1; d >= 0; d--) {
       if (p.validShape.dimensionSize[d] > 1 && p.stride[d] != bytes) throw std::runtime_error(name + ": padded layout");
@@ -236,9 +237,12 @@ struct Trainer {
     check(hbUCPMemFlush(&mem.at(name), HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   }
 
-  // the numbers of all cores in a row, or those of lr, the same for all
-  void write(const Model &m, const std::string &name, const float *v) {
-    const int64_t n = m.size(name) / 2, next = stride.at(name) ? n : 0;
+  // the numbers of all cores in a row, float or, for ids, int32_t; or those of lr, the same for all
+  void write(const Model &m, const std::string &name, const void *from) {
+    const int64_t bytes = m.size(name), n = bytes / 2, next = stride.at(name) ? n : 0;
+    if (m.prop.at(name).tensorType == HB_DNN_TENSOR_TYPE_S32)
+      return write(name, [&](__fp16 *d, int c) { std::memcpy(d, static_cast<const char *>(from) + c * bytes, bytes); });
+    const float *v = static_cast<const float *>(from);
     write(name, [&](__fp16 *d, int c) { for (int64_t i = 0; i < n; i++) d[i] = v[c * next + i]; });
   }
 
@@ -281,7 +285,7 @@ void bt_close(Trainer *t) { delete t; }
 // One training step on x (batch, features...) and the labels y[0], y[1], ... (batch, ...); lr: as many numbers as update.hbm
 // takes; *loss is the batch sum. The update still runs when this returns, so the BPU works while the caller prepares the
 // next batch; if it fails, the next call says so.
-int bt_step(Trainer *t, const float *x, const float *const *y, const float *lr, float *loss) {
+int bt_step(Trainer *t, const void *x, const float *const *y, const float *lr, float *loss) {
   return guard([&] {
     for (int64_t i = 0; t->classes && i < t->grad.size("y0") / 2 * t->cores; i++)
       if (!(y[0][i] >= 0 && y[0][i] < t->classes))
@@ -297,7 +301,7 @@ int bt_step(Trainer *t, const float *x, const float *const *y, const float *lr, 
 }
 
 // out[0], out[1], ...: arrays (batch, ...) for what the model returns
-int bt_predict(Trainer *t, const float *x, float *const *out) {
+int bt_predict(Trainer *t, const void *x, float *const *out) {
   return guard([&] {
     t->write(t->predict, "x", x);
     t->run(t->predict);

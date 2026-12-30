@@ -7,18 +7,21 @@ import torch
 from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
-from .base import axis, const, lift, nchw, nhwc, op, value
+from .base import axis, const, integers, lift, nchw, nhwc, op, value
 from .lut import FAR, lut
 
 
 def _aligned(n, a):
     """The input a of node n, a node or a number, with as many dimensions as the result: so they line up in N,H,W,C, too."""
+    dtype = np.int32 if any(integers(b.meta["bpu"]) for b in n.all_input_nodes) else np.float16
+    if dtype is np.int32 and (a.meta["val"].is_floating_point() if isinstance(a, torch.fx.Node) else isinstance(a, float)):
+        raise NotImplementedError(f"{n.target}: integers can only be compared with integers")
     if not isinstance(a, torch.fx.Node):
-        return const(a)
+        return const(a, dtype)
     v, shape, rank = a.meta["bpu"], a.meta["val"].shape, len(n.meta["val"].shape)
     full = [1] * (rank - len(shape)) + list(shape)
     if isinstance(v, torch.Tensor):
-        return const(v.reshape(full))
+        return const(v.reshape(full), dtype)
     return v if rank < 4 or rank == len(shape) or shape.numel() == 1 else nhwc(hbir.reshape(nchw(v), full))
 
 
