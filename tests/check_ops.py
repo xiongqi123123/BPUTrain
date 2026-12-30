@@ -19,6 +19,7 @@ few = torch.arange(5)
 channel = torch.arange(1.0, 7)[:, None, None] / 4  # another number for each of 6 channels
 # images as wide as they have channels: numbers that end up in the wrong dimension are no error there, but change the result
 square = lambda f: lambda x, y, u, v: f(x[..., :6], y[..., :6], channel)
+batch_norm = lambda size: lambda x, y, u, v: F.batch_norm(x * size, None, None, v[0, :6, 0], v[1, :6, 0], True)
 compare = (torch.gt, torch.ge, torch.lt, torch.le, torch.eq, torch.ne)
 # functions of x and y (4,6,8,8), both with many equal numbers, u and v (4,24,5), and maybe ids (4,7), integers below 3072
 CASES = {
@@ -68,6 +69,7 @@ CASES = {
         u * u * 0.1 + 0.5) ** 7.9,
     "5-D sum": lambda x, y, u, v: (x.view(4, 2, 3, 8, 8) * y[:2, :3]).sum(1) + x.view(4, 2, 3, 8, 8).mean(1) * y[:, 3:],
     "5-D sum of a cube": lambda x, y, u, v: x.view(4, 6, 4, 4, 4).sum(1).flatten(1) * y[:, :4, :4, :4].flatten(1),
+    **{f"batch_norm of {size}": batch_norm(size) for size in (0.01, 80, 500)},
     "softmax": lambda x, y, u, v: x.softmax(1) * y + y.softmax(-1) * x + (x * y).softmax(2) * 3,
     "softmax 3-D": lambda x, y, u, v: u.softmax(-1) * v + (v * 2).softmax(1) * u + (u + v).softmax(0),
     "layer_norm": lambda x, y, u, v: F.layer_norm(u, [5], v[0, 0], v[1, 1]) + F.layer_norm(v, [24, 5]) * u,
@@ -77,7 +79,7 @@ CASES = {
     "group_norm": lambda x, y, u, v: F.group_norm(x, 3, u[0, :6, 0], u[1, :6, 1]) + F.group_norm(y * 0.01, 1) * x,
     "group_norm 3-D": lambda x, y, u, v: F.group_norm(u, 4, v[0, :, 0], v[1, :, 1]),
     "rms_norm": lambda x, y, u, v: F.rms_norm(u, [5], v[0, 0]) * v + F.rms_norm(v * 700, [24, 5]) * u,
-    "instance_norm": lambda x, y, u, v: F.instance_norm(x * 3, weight=u[0, :6, 0], bias=v[0, :6, 0]) * y,
+    "instance_norm": lambda x, y, u, v: F.instance_norm(x * 300, weight=u[0, :6, 0], bias=v[0, :6, 0]) * y,
     "amax": lambda x, y, u, v: x.amax((2, 3)) * y[:, :, 0, 0] + ((u * v).amax(1, True) * u).sum(),
     "embedding": lambda x, y, u, v, ids: F.embedding(ids, torch.cat([x, y]).view(3072, 1), 2049) * u[:, :7] + F.embedding(
         ids[:1, :1], y.view(1536, 1).repeat(2, 1)),

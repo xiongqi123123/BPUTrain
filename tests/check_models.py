@@ -4,8 +4,9 @@
 Fails if a gradient has cos < 0.96 to autograd (rounding activations to int8 already moves the first layer of a CNN to
 0.968-0.989, depending on the random numbers), if 40 training steps move a weight elsewhere or 12% less or more than in
 PyTorch (int8 alone: cos down to 0.978 in the windows model, again depending on the random numbers), if a reloaded checkpoint
-predicts something else, if bad input is accepted, or if the first step leaves running statistics off by 0.3% (means: of
-the standard deviation). With batch normalization, int8 alone moves small gradients to 0.95 and weights to 0.94 and 12%.
+predicts something else, if bad input is accepted, or if running statistics are off by 0.3% (means: of the standard
+deviation) after the first step, or long after a few batches of huge inputs. With batch normalization, int8 alone moves small
+gradients to 0.95 and weights to 0.94 and 12%.
 A bias in front of it has no gradient; it must stay within 1% of where it was.
 """
 
@@ -45,6 +46,8 @@ def check(d):
     w0 = weights()
     outs = max(norm(v - ref[f"out{i}"]) / norm(ref[f"out{i}"]) for i, v in enumerate(predict(t, x[0])))
     losses, stats, wd = [], [n for n, _ in t.meta["stats"]], float(ref["wd"]) / t.meta["scale"]
+    apart = lambda a, b: np.max([norm(a[k] - b[k]) / norm(np.sqrt(b[k[:-4] + "var"]) if k.endswith("mean") else b[k])
+                                 for k in stats] or 0)
     for i in range(len(ref["losses"])):
         losses.append(t.step(x[i % len(x)], y(i % len(x)), lr=lr))
         if i == 0:  # slots started at 0: v is now the gradient, m a part of it, s its size; without slots use the update
@@ -54,9 +57,7 @@ def check(d):
                 v = w0[j] - w if slot is None else t._session.read(f"{slot}{j}", w.shape).astype(np.float64)
                 v = v * np.sign(w0[j] - w) if slot == "s" else v / (1 - t.meta["betas"][0]) if slot == "m" else v
                 g.append(cos(v - wd * w0[j] if slot else v, ref[f"g{j}"]))
-            state = t.state_dict()
-            off = [norm(state[k] - ref[k]) / norm(np.sqrt(ref[k[:-4] + "var"]) if k.endswith("mean") else ref[k])
-                   for k in stats]
+            off = apart(t.state_dict(), ref)
     w1 = weights()
     move = [cos(w1[j] - w0[j], ref[f"w{j}"] - w0[j]) for j in range(len(names))]
     size = [norm(w1[j] - w0[j]) / max(norm(ref[f"w{j}"] - w0[j]), 1e-30) for j in range(len(names))]
@@ -70,9 +71,6 @@ def check(d):
     for n, a, b, c in zip(names, g, move, size):
         print(f"    {n:12s} gradient cos {a:.4f} | movement after {len(losses)} steps cos {b:.4f}, size {c:.4f}")
 
-    if stats:
-        print(f"    {len(stats)} running statistics, off by at most {max(off):.5f} after the first step")
-
     with tempfile.TemporaryDirectory() as tmp:  # a fresh trainer must continue from the checkpoint
         f = os.path.join(tmp, "w.npz")
         t.save(f)
@@ -81,6 +79,14 @@ def check(d):
         n = len(x[0]) + 3  # not a multiple of the batch
         z = np.concatenate([x[0], x[1]])[:n]
         same = all(np.array_equal(a, b) and len(a) == n for a, b in zip(predict(u, z), predict(t, z)))
+    if stats:
+        for i in range(600):
+            if i == 300:
+                before = t.state_dict()
+            t.step(x[0] * (2000 if 300 <= i < 303 else 1), y(0), lr=0)
+        late = apart(t.state_dict(), before)
+        print(f"    {len(stats)} running statistics, off by {off:.5f} after the first step, {late:.5f} long after huge inputs")
+        off = np.max([off, late])
     bad = np.full(ys[0][0].shape, t.meta["classes"] or 5000)
     strict = raises(t.step, x[0], bad if t.meta["single"]["y"] else [bad, *y(0)[1:]], lr=lr)
     strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
@@ -88,7 +94,7 @@ def check(d):
         strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
-    ok = ok and same and strict and still and max(off, default=0) < 0.003
+    ok = ok and same and strict and still and off < 0.003
     print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, bad input rejected {strict})", flush=True)
     return ok
 

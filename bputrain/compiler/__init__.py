@@ -105,19 +105,19 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
         return f32(loss), *join(rest[:len(params)]), *join_stats(batch)
 
     def update(lr, *state):
-        def total():
-            return functools.reduce(hbir.add, [state.pop(0) for _ in each])
+        def total(part=lambda v: v):
+            return functools.reduce(hbir.add, [part(state.pop(0)) for _ in each])
 
         state = list(state)
         lr, *undo = [lr] if optimizer.numbers == 1 else [
             hbir.slice(lr, begin=[0, 0, i], end=[1, 1, i + 1], step=[1, 1, 1]) for i in range(optimizer.numbers)]
-        g, t = total(), total() if stats else None
+        g, t = total(), total(lambda v: hbir.mul(v, const(1 / cores))) if stats else None  # the sum may not fit in f16
         p, r, *slots = [state.pop(0) for _ in range(2 + len(optimizer.slots))]
         d, slots = optimizer.direction(g, slots, p, scale, *undo)
         new = [*apply(p, r, d, lr, optimizer.factor(scale)), *slots]
         if stats:
             b, e = state
-            step = hbir.mul(hbir.sub(hbir.mul(t, const(1 / cores)), b), const(momentum))
+            step = hbir.mul(hbir.sub(t, b), const(momentum))
             new += carry(b, hbir.add(e, step))
         return *new, hbir.abs(lr)
 

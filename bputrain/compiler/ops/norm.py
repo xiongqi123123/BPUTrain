@@ -7,6 +7,7 @@ from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
 from .base import axis, const, lift, op
+from .lut import FAR
 from .shape import _reshape, _whole
 
 
@@ -37,20 +38,25 @@ def batch_norm(n, x, w, b, training, _, eps):
     """Also returns the mean and 1 / sqrt(variance + eps) of this batch, for backward and the running statistics."""
     _, w, b = _args(n, x, w, b)
     mean = _over(hbir.reduce_mean, x)
-    x = n.meta["centered"] = hbir.sub(x, mean)
-    inv = hbir.reciprocal(hbir.sqrt(hbir.add(_over(hbir.reduce_mean, hbir.mul(x, x)), const(eps))))
-    return _affine(x, inv if w is None else hbir.mul(inv, w), b), *_flat(mean, inv)
+    x = hbir.sub(x, mean)
+    # f16 holds squares up to 65504: those of x / 16 fit up to 4095. The mean in f32 loses nothing of small ones.
+    # Squares in f32, as in layer_norm, would need no 16, but a small CNN takes 15% longer with them
+    z = hbir.mul(x, const(1 / 16))
+    var = _over(lambda v, dims: hbir.reduce_mean(v, dims, output_type=ir.F32Type.get()), hbir.mul(z, z))
+    inv = _inverse(hbir.mul(var, np.full([1] * len(x.type.shape), 256, np.float32)), eps)
+    y = n.meta["normal"] = hbir.mul(x, inv)
+    return _affine(y, w, b), *_flat(mean, inv)
 
 
 @op("aten.native_batch_norm_backward.default", node=True)
 def batch_norm_backward(n, d, x, w, mean, var, _, inv, training, eps, mask):
-    x = n.args[5].args[0].meta["centered"]
+    y = n.args[5].args[0].meta["normal"]
     count, w, inv = _args(n, d, w, inv)
     # sums, not means: those of small gradients would have few digits left in f16
-    db, dw = _over(hbir.reduce_sum, d), hbir.mul(_over(hbir.reduce_sum, hbir.mul(d, x)), inv)
-    # dx = scale * (d - mean(d) - x * mean(d * x) / (variance + eps))
+    db, dw = _over(hbir.reduce_sum, d), _over(hbir.reduce_sum, hbir.mul(d, y))
+    # dx = scale * (d - mean(d) - y * mean(d * y))
     scale, part = inv if w is None else hbir.mul(inv, w), const(1 / count)
-    along = hbir.mul(x, hbir.mul(hbir.mul(hbir.mul(dw, part), inv), scale))
+    along = hbir.mul(y, hbir.mul(hbir.mul(dw, part), scale))
     dx = hbir.sub(hbir.sub(hbir.mul(d, scale), along), hbir.mul(hbir.mul(db, part), scale))
     return dx, *_flat(dw, db)
 
@@ -62,10 +68,9 @@ def batch_norm_predict(n, x, w, b, mean, var, _, eps):
     return _affine(x, inv if w is None else hbir.mul(inv, w), b), None, None
 
 
-def _inverse(x, mean, eps):
-    """1 / sqrt(variance + eps) of centered x. In f32: the square of 256 is too large for f16."""
-    var = mean(hbir.mul(x, x, output_type=ir.F32Type.get()))
-    inv = hbir.reciprocal(hbir.sqrt(hbir.add(var, np.full([1] * len(x.type.shape), eps, np.float32))))
+def _inverse(var, eps):
+    """1 / sqrt(var + eps) of a variance in f32."""
+    inv = hbir.reciprocal(hbir.sqrt(hbir.add(var, np.full([1] * len(var.type.shape), eps, np.float32))))
     return hbir.cast_type(inv, output_type=ir.F16Type.get())
 
 
@@ -81,7 +86,8 @@ def layer_norm(n, x, size, w, b, eps):
     over, _, w = _layers(n, x, size, n.args[2])
     mean = hbir.reduce_mean(x, over)
     x = hbir.sub(x, mean)
-    inv = _inverse(x, lambda v: hbir.reduce_mean(v, over), eps)
+    # squares in f32: the sum of many residual connections may be beyond what the 1 / 16 of batch_norm is enough for
+    inv = _inverse(hbir.reduce_mean(hbir.mul(x, x, output_type=ir.F32Type.get()), over), eps)
     y = n.meta["normal"] = hbir.mul(x, inv)
     return _affine(y, w, _layers(n, x, size, n.args[3])[2]), mean, inv
 
@@ -98,6 +104,8 @@ def layer_norm_backward(n, d, x, size, mean, inv, w, b, mask):
 
 
 def variance(inv, eps, count):
-    """The unbiased variance, which PyTorch keeps a running mean of, from what batch_norm returns."""
+    """The unbiased variance, which PyTorch keeps a running mean of, from what batch_norm returns.
+    At most 65504, the limit of f16: predict scales inputs with a standard deviation above 255 down too little."""
     std = hbir.reciprocal(inv)
-    return hbir.max(hbir.mul(hbir.sub(hbir.mul(std, std), const(eps)), const(count / (count - 1))), const(0))
+    var = hbir.mul(hbir.sub(hbir.mul(std, std), const(eps)), const(count / (count - 1)))
+    return hbir.min(hbir.max(var, const(0)), const(FAR))
