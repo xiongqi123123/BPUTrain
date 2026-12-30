@@ -2,6 +2,7 @@
 
 from .adam import Adam
 from .base import Optimizer, apply, carry
+from .rmsprop import RMSprop
 from .sgd import SGD
 
-__all__ = ["Adam", "SGD", "Optimizer", "apply", "carry"]
+__all__ = ["Adam", "RMSprop", "SGD", "Optimizer", "apply", "carry"]

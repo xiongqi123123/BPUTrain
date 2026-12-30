@@ -45,10 +45,13 @@ def check(d):
     losses, stats, wd = [], [n for n, _ in t.meta["stats"]], float(ref["wd"]) * len(y[0])
     for i in range(len(ref["losses"])):
         losses.append(t.step(x[i % len(x)], y[i % len(x)], lr=lr))
-        if i == 0:  # the first slot, v or m, starts at 0 and is now a multiple of the gradient; without slots use the update
+        if i == 0:  # slots started at 0: v is now the gradient, m a part of it, s its size; without slots use the update
             slot = next(iter(t.meta["slots"]), None)
-            g = [cos(f8(t._session.read(f"{slot}{j}", w.shape)) - wd * f8(w0[j]) if slot else w0[j] - w, ref[f"g{j}"])
-                 for j, w in enumerate(weights())]
+            g = []
+            for j, w in enumerate(weights()):
+                v = w0[j] - w if slot is None else t._session.read(f"{slot}{j}", w.shape).astype(np.float64)
+                v = v * np.sign(w0[j] - w) if slot == "s" else v / (1 - t.meta["betas"][0]) if slot == "m" else v
+                g.append(cos(v - wd * w0[j] if slot else v, ref[f"g{j}"]))
             state = t.state_dict()
             off = [norm(state[k] - ref[k]) / norm(np.sqrt(ref[k[:-4] + "var"]) if k.endswith("mean") else ref[k])
                    for k in stats]

@@ -75,7 +75,7 @@ def write_package(model, reduction, optimizer, x, y, classes, out, jobs):
         g, t = total(), total() if stats else None
         p, r, *slots = [state.pop(0) for _ in range(2 + len(optimizer.slots))]
         d, slots = optimizer.direction(g, slots, p, scale)
-        new = [*apply(p, r, d, lr, scale if optimizer.scaled else 1.0), *slots]
+        new = [*apply(p, r, d, lr, optimizer.factor(scale)), *slots]
         if stats:
             b, e = state
             step = hbir.mul(hbir.sub(hbir.mul(t, const(1 / cores)), b), const(momentum))

@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.3-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.4-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -121,7 +121,7 @@ for x, y in bt.prefetch(batches):
 | 硬件 | RDK S600 | 其他 RDK |
 | 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`BatchNorm1d/2d`、`MaxPool2d`、全局平均池化、`ReLU`、`SiLU`、`Sigmoid`、最近邻 `Upsample`（整数倍）、`Flatten`、拼接、切分和切片、四则运算（如残差连接），以及 `exp`、`sqrt`、`min`/`max`、`where` 等逐元素运算 | 其他归一化、Transformer |
 | 损失 | `CrossEntropyLoss`，2–100 类 | |
-| 优化器 | SGD（可带动量、权重衰减）、Adam | AdamW |
+| 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam 和 RMSprop（可带权重衰减） | AdamW |
 | 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。

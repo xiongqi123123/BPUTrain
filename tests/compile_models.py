@@ -2,7 +2,7 @@
 
   PYTHONPATH=. python3 tests/compile_models.py <out dir> <model>|reject [threads]
   then on the board: PYTHONPATH=. python3 tests/check_models.py <out dir>/*
-ref.npz: 8 batches, and from plain autograd + torch.optim.SGD: gradients and running statistics of the first step, then
+ref.npz: 8 batches, and from plain autograd + torch.optim: gradients and running statistics of the first step, then
 losses and final weights of STEPS steps. Like the cores of the BPU, PyTorch normalizes every share of a batch on its own.
 """
 
@@ -19,7 +19,8 @@ import bputrain as bt
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../examples/resnet"))
 from model import build as resnet
 
-STEPS, LR = 40, 0.05
+STEPS = 40
+LR = {"SGD": 0.05, "Adam": 1e-3, "RMSprop": 1e-4}  # the first step of RMSprop is 1 / sqrt(1 - alpha) times that of Adam
 
 
 def mlp(*sizes, bias=True):
@@ -125,23 +126,28 @@ def late():  # late in training: sure of class 0, and check makes that the right
     return m
 
 
-MODELS = {  # model, input shape, batch, classes, momentum or arguments of SGD (lr: instead of LR) or "adam"
+MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimizer and its arguments (lr: instead of LR)
     "mnist": (lambda: mlp(784, 1024, 1024, 10), (784,), 512, 10, 0.9),
     "small": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9),
     "deep": (lambda: mlp(784, 512, 512, 512, 512, 10), (784,), 256, 10, 0.9),
     "nobias": (lambda: mlp(784, 512, 10, bias=False), (784,), 512, 10, 0.0),
     "residual": (Residual, (10, 10), 50, 7, 0.9),  # a batch for two cores
     "scalar": (Scalar, (100,), 63, 5, 0.9),  # for one core
-    "adam": (lambda: mlp(784, 256, 10), (784,), 128, 10, "adam"),
+    "adam": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", {})),
+    "adaml2": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", dict(weight_decay=0.01))),
+    "nesterov": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, nesterov=True, weight_decay=5e-3))),
+    "rmsprop": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", {})),
+    "rmsmom": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", dict(alpha=0.9, momentum=0.9, weight_decay=0.01))),
     "late": (late, (784,), 128, 10, 0.9),
     "conv": (lambda: cnn((1, 8, 16), 16, 10), (1, 16, 16), 32, 10, 0.9),
     "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
     "windows": (windows, (3, 32, 32), 32, 10, 0.9),
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
     "norm": (norm, (784,), 128, 10, 0.9),
-    "resnet": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10, dict(momentum=0.9, weight_decay=5e-3)),
+    "resnet": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10,
+               ("SGD", dict(momentum=0.9, weight_decay=5e-3))),
     # at LR the smallest change grows until step 40: 0.1% of noise on the first weights moves the loss of PyTorch by 0.08
-    "csp": (Csp, (3, 16, 16), 64, 10, dict(momentum=0.9, lr=0.01)),
+    "csp": (Csp, (3, 16, 16), 64, 10, ("SGD", dict(momentum=0.9, lr=0.01))),
     "functions": (Functions, (100,), 64, 5, 0.9),
     "shapes": (Shapes, (3, 16, 16), 32, 10, 0.9),
     "tiny": (lambda: resnet((16,), 1), (3, 16, 16), 64, 10, 0.9),  # as many channels as samples per core: broke hbdk4 once
@@ -164,25 +170,24 @@ def step(model, x, y, cores):
 
 
 def check(name, out, jobs):
-    make, shape, batch, classes, mom = MODELS[name]
-    adam, sgd = mom == "adam", dict(mom) if isinstance(mom, dict) else dict(momentum=mom)
-    lr = 1e-3 if adam else sgd.pop("lr", LR)
+    make, shape, batch, classes, opt = MODELS[name]
+    kind, args = ("SGD", dict(momentum=opt)) if isinstance(opt, float) else (opt[0], dict(opt[1]))
+    lr = args.pop("lr", LR[kind])
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
     y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes)).argmax(-1)  # learnable labels
     if name == "late":
         y[:] = 0
-    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.Adam() if adam else bt.SGD(**sgd),
-               example=(x[0], y[0]), out=d, jobs=jobs)
+    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=getattr(bt, kind)(**args), example=(x[0], y[0]),
+               out=d, jobs=jobs)
 
-    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, wd=sgd.get("weight_decay", 0.0),
+    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, wd=args.get("weight_decay", 0.0),
                logits=model.eval()(x[0]).detach().numpy())
     model.train()
     with open(os.path.join(d, "meta.json")) as f:
         cores = json.load(f)["cores"]
-    ps, losses = model.parameters(), []
-    opt = torch.optim.Adam(ps, lr) if adam else torch.optim.SGD(ps, lr, **sgd)
+    losses, opt = [], getattr(torch.optim, kind)(model.parameters(), lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
         losses.append(step(model, x[i % 8], y[i % 8], cores))
@@ -206,6 +211,12 @@ def reject():
     frozen = mlp(16, 16, 4)
     frozen[0].weight.requires_grad_(False)
     ce = nn.CrossEntropyLoss()
+    try:
+        bt.SGD(nesterov=True)
+    except ValueError as e:
+        print(f"OK rejected: {e}")
+    else:
+        raise AssertionError("nesterov without momentum was accepted")
     for want, model, loss, x in (
         ("gelu", nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 4)), ce, x),
         ("convolution", nn.Sequential(nn.Conv1d(2, 4, 3), nn.Flatten(), nn.Linear(24, 4)), ce, x.reshape(8, 2, 8)),
