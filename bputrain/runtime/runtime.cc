@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -223,10 +224,15 @@ struct Trainer {
     return *std::find_if(m.out.begin(), m.out.end(), [&](const std::string &n) { return stride.count(n); });
   }
 
-  // fill(first f16 number of a core's part, core)
+  // fill(first f16 number of a core's part, core), from 1 MB on with a thread for each part: one thread needs 3 ms for 16
+  // images of 320 x 320, but several take longer for less than 1 MB
   template <class F>
   void write(const std::string &name, F fill) {
-    for (int c = 0; c < cores; c++) fill(static_cast<__fp16 *>(part(name, c * stride.at(name)).virAddr), c);
+    const auto how = mem.at(name).memSize > 1 << 20 ? std::launch::async : std::launch::deferred;
+    std::vector<std::future<void>> parts;
+    for (int c = 0; c < cores; c++)
+      parts.push_back(std::async(how, fill, static_cast<__fp16 *>(part(name, c * stride.at(name)).virAddr), c));
+    for (auto &p : parts) p.get();
     check(hbUCPMemFlush(&mem.at(name), HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   }
 
