@@ -28,10 +28,15 @@ def shifted(x, at, size, step=(1, 1), fill=0.0):
 
 def windows(x, rows, columns, size, step=(1, 1)):
     """The images shifted(x, (i, j), size, step) for i in rows for j in columns as the channels of one."""
-    if len(columns) > 1:  # all columns, then all rows of them, takes fewer slices than every pixel for itself
-        x = hbir.concat(shifted(x, [(0, j) for j in columns], (x.type.shape[1], size[1]), (1, step[1])), 3)
-        columns, step = [0], (step[0], 1)
-    return hbir.concat(shifted(x, [(i, columns[0]) for i in rows], size, step), 3)
+    def across(x):
+        return hbir.concat(shifted(x, [(0, j) for j in columns], (x.type.shape[1], size[1]), (1, step[1])), 3)
+
+    def down(x):
+        return hbir.concat(shifted(x, [(i, 0) for i in rows], (size[0], x.type.shape[2]), (step[0], 1)), 3)
+
+    # all columns, then all rows of them, takes fewer slices than every pixel for itself. A single column comes last: hbdk4
+    # writes an image with zeros on all four sides to memory, up to 32 times as large as it is
+    return down(across(x)) if len(columns) > 1 else across(down(x))
 
 
 def forward(size, kernel, stride, pad, dilation):

@@ -71,6 +71,8 @@ CASES = {
     "5-D sum": lambda x, y, u, v: (x.view(4, 2, 3, 8, 8) * y[:2, :3]).sum(1) + x.view(4, 2, 3, 8, 8).mean(1) * y[:, 3:],
     "5-D sum of a cube": lambda x, y, u, v: x.view(4, 6, 4, 4, 4).sum(1).flatten(1) * y[:, :4, :4, :4].flatten(1),
     **{f"batch_norm of {size}": batch_norm(size) for size in (0.01, 80, 500)},
+    "batch_norm, silu": lambda x, y, u, v: F.silu(batch_norm(3)(x, y, u, v)) * y + F.silu(F.batch_norm(y, None, None, None, None, True)),
+    "batch_norm, silu 2-D": lambda x, y, u, v: F.silu(F.batch_norm(u[0], None, None, v[0, 0], v[0, 1], True)) * v[1],
     "softmax": lambda x, y, u, v: x.softmax(1) * y + y.softmax(-1) * x + (x * y).softmax(2) * 3,
     "softmax 3-D": lambda x, y, u, v: u.softmax(-1) * v + (v * 2).softmax(1) * u + (u + v).softmax(0),
     "layer_norm": lambda x, y, u, v: F.layer_norm(u, [5], v[0, 0], v[1, 1]) + F.layer_norm(v, [24, 5]) * u,
@@ -157,6 +159,8 @@ CASES = {
     "batch_norm 3-D": lambda x, y, u, v: F.batch_norm(u, None, None, v[0, :, 0], v[1, :, 1], True) + F.instance_norm(v) * u,
     "convolution 1-D": lambda x, y, u, v: F.conv1d(u, v[:, :12].tanh(), v[0, :4, 0], 2, 2, groups=2)[..., :3] + F.conv1d(
         v, weight=u[:, :, 1:4].tanh(), dilation=2, padding="same")[..., 1:4],
+    "convolution, padding left and right": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), padding=(0, 1)),
+    "convolution, padding left": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), stride=(1, 2), padding=(0, 1)),
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
     "constant of 4 dimensions": lambda x, y, u, v: x * picture + y,
     "mean": lambda x, y, u, v: x.mean((2, 3)) * y.sum((2, 3)) + F.adaptive_avg_pool2d(y, 1).flatten(1),

@@ -56,10 +56,12 @@ def int8(x, factor):
 
 
 def after(x, d):
-    """x, int8 as d, but not before d is there: max(x, -128), the -128 made from d. hbdk4 works ahead: what it can already
-    spread out of x, it does, and writes it to memory until d comes."""
-    end = [d.type.shape[0] if d.type.shape[0] == x.type.shape[0] else 1, 1, 1, 1]
-    return hbir.max(x, hbir.min(hbir.slice(d, begin=[0] * 4, end=end, step=[1] * 4), np.full([1] * 4, -128, np.int8)))
+    """x, int8 or f16 as d, but not before d is there: max(x, lowest), the lowest number made from d. hbdk4 works ahead:
+    what it can already spread out of x, it does, and writes it to memory until d comes."""
+    end = [d.type.shape[0] if d.type.shape[0] == x.type.shape[0] else 1] + [1] * (len(d.type.shape) - 1)
+    low = np.float16(-65504) if d.type.element_type == ir.F16Type.get() else np.int8(-128)
+    d = hbir.slice(d, begin=[0] * len(end), end=end, step=[1] * len(end))
+    return hbir.max(x, hbir.min(d, np.full([1] * len(end), low)))
 
 
 def mac(x, w, stride=1, dilation=1, groups=1):

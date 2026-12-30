@@ -1,6 +1,7 @@
 """Batch normalization, over all dimensions but the channels, on (N,H,W,C) or (1,N,C), and layer normalization."""
 
 import math
+import operator
 
 import numpy as np
 from hbdk4.compiler import ir
@@ -8,6 +9,7 @@ from hbdk4.compiler.ops import hbir
 
 from .base import axis, const, lift, op
 from .lut import FAR
+from .mac import after
 from .shape import _reshape, _whole
 
 
@@ -29,6 +31,15 @@ def _affine(x, w, b):
     return y if b is None else hbir.add(y, b)
 
 
+def again(n, x, d):
+    """x, which backward gets from the fx node n, computed again if n is batch normalization with a weight: from the y that
+    its backward keeps anyway, so that x itself need not be kept. Not before d is there, or hbdk4 takes the x it has."""
+    if n.target is not operator.getitem or n.args[1] or "affine" not in n.args[0].meta:
+        return x
+    y, w, b = n.args[0].meta["affine"]
+    return x if w is None else _affine(y, after(w, d), b)
+
+
 def _flat(*vs):
     return [hbir.reshape(v, lift([v.type.shape[-1]])) for v in vs]
 
@@ -45,6 +56,7 @@ def batch_norm(n, x, w, b, training, _, eps):
     var = _over(lambda v, dims: hbir.reduce_mean(v, dims, output_type=ir.F32Type.get()), hbir.mul(z, z))
     inv = _inverse(hbir.mul(var, np.full([1] * len(x.type.shape), 256, np.float32)), eps)
     y = n.meta["normal"] = hbir.mul(x, inv)
+    n.meta["affine"] = y, w, b
     return _affine(y, w, b), *_flat(mean, inv)
 
 

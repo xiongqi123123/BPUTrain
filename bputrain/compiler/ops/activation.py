@@ -6,6 +6,7 @@ from hbdk4.compiler.ops import hbir
 from .base import axis, const, op, value
 from .lut import lut
 from .math import clamp
+from .norm import again
 
 
 @op("aten.relu.default")
@@ -50,9 +51,9 @@ def silu(x):  # hbir.swish is off by up to 12% where the result is small
     return lut(torch.nn.functional.silu, x)
 
 
-@op("aten.silu_backward.default")
-def silu_backward(grad, x):
-    return hbir.mul(grad, lut(torch.nn.functional.silu, x, derivative=True))
+@op("aten.silu_backward.default", node=True)
+def silu_backward(n, grad, x):
+    return hbir.mul(grad, lut(torch.nn.functional.silu, again(n.args[1], x, grad), derivative=True))
 
 
 @op("aten.tanh.default")
