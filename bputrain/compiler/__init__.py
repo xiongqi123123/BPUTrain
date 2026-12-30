@@ -28,17 +28,41 @@ ALIGN, WIDTH = 128, 2048  # f16 numbers: parameters start at multiples of ALIGN;
 
 
 def layout(shapes, cores):
-    """Tensors in one row, for all cores to work on: where each starts, and the shape of the piece of one core."""
-    sizes = [-(-math.prod(s) // ALIGN) * ALIGN for s in shapes]
+    """Tensors in one row, for all cores to work on: where each starts, and the shape of the piece of one core. The vectors
+    come first and without gaps, see together."""
+    vectors = [i for i, s in enumerate(shapes) if len(s) < 2]
+    groups = [vectors] * bool(vectors) + [[i] for i in range(len(shapes)) if i not in vectors]
+    sizes = [-(-sum(math.prod(shapes[i]) for i in g) // ALIGN) * ALIGN for g in groups]
     piece = [1, -(-(sum(sizes) + cores * ALIGN) // (cores * WIDTH)), WIDTH]
-    offsets, end = [], 0
-    for size in sizes:
+    offsets, end = {}, 0
+    for group, size in zip(groups, sizes):
         # no tensor may start where the piece of a core does: the BPU library knows a mapped tensor by its address and
         # would take the mapping of that core for all of them, see Trainer in runtime.cc
         end += ALIGN if end and end % (piece[1] * WIDTH) == 0 else 0
-        offsets.append(end)
+        for i in group:
+            offsets[i] = end + sum(math.prod(shapes[j]) for j in group if j < i)
         end += size
-    return offsets, piece
+    return [offsets[i] for i in range(len(shapes))], piece
+
+
+def together(shapes):
+    """For the BPU, the vectors among these tensors are a single one: to start a task takes time for each of its tensors.
+    Returns the shapes that it sees, by number of the (first) tensor, and functions from its tensors to all, and back."""
+    vectors = [i for i, s in enumerate(shapes) if len(s) < 2]
+    ends = np.cumsum([math.prod(shapes[i]) for i in vectors]).tolist()
+    seen = {i: [1, 1, ends[-1]] if i in vectors else stored(s) for i, s in enumerate(shapes) if i not in vectors[1:]}
+
+    def split(tensors):
+        tensors = dict(zip(seen, tensors))
+        row = tensors[vectors[0]] if vectors else None
+        for i, start, end in zip(vectors, [0, *ends], ends):
+            tensors[i] = hbir.slice(row, begin=[0, 0, start], end=[1, 1, end], step=[1, 1, 1])
+        return [tensors[i] for i in range(len(shapes))]
+
+    def join(tensors):
+        return [hbir.concat([tensors[j] for j in vectors], 2) if i in vectors else tensors[i] for i in seen]
+
+    return seen, split, join
 
 
 def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra):
@@ -55,21 +79,23 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     bwd, fwd, counts = trace(model, loss, x, ys)
     offsets, piece = layout([p.shape for p in params.values()], cores)
     more, small = layout([s.shape for s in stats.values()], cores)
-    weights = {f"p{i}": stored(p.shape) for i, p in enumerate(params.values())}
-    running = {f"b{i}": lift(s.shape) for i, s in enumerate(stats.values(), len(params))}
+    seen, split, join = together([p.shape for p in params.values()])
+    weights = {f"p{i}": s for i, s in seen.items()}
+    seen, split_stats, join_stats = together([s.shape for s in stats.values()])
+    running = {f"b{i + len(params)}": s for i, s in seen.items()}
     kinds, each = {k: piece for k in ("p", "r", *optimizer.slots)}, range(cores)
     if stats:
         kinds |= {"b": small, "e": small}
     momentum = next((m.momentum for m in keep.values()), None)
 
     def grad(x, *rest):
-        loss, *rest = lower(bwd, [*rest[len(ys):], *map(nhwc, (x, *rest[:len(ys)]))])
+        loss, *rest = lower(bwd, [*split(rest[len(ys):]), *map(nhwc, (x, *rest[:len(ys)]))])
         if idle := [n for n, g in zip(params, rest) if isinstance(g, np.ndarray)]:
             raise NotImplementedError(f"parameters that the loss does not depend on: {idle}")
         batch = rest[len(params):]
         for i, name in enumerate(keep):  # mean, 1 / sqrt(variance + eps)
             batch[2 * i + 1] = variance(batch[2 * i + 1], keep[name].eps, counts[name])
-        return f32(loss), *rest[:len(params)], *batch
+        return f32(loss), *join(rest[:len(params)]), *join_stats(batch)
 
     def update(lr, *state):
         def total():
@@ -87,7 +113,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
         return *new, hbir.abs(lr)
 
     def predict(x, *state):
-        return tuple(map(nchw, lower(fwd, [*state, nhwc(x)])))
+        p, b = state[:len(weights)], state[len(weights):]
+        return tuple(map(nchw, lower(fwd, [*split(p), *split_stats(b), nhwc(x)])))
 
     def hold(*arrays):
         return (hbir.concat([hbir.slice(a, begin=[0, 0, 0], end=[1, 1, ALIGN], step=[1, 1, 1]) for a in arrays], 1),)

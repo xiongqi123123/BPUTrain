@@ -15,7 +15,8 @@ State, all f16: p weights, r what rounding has dropped from them so far, one let
 momentum, and for models with batch normalization b its running means and variances and e what rounding has dropped from b.
 Each is one array with all tensors in a row, tensor i from offsets[i] on, and so are g, the gradients of a core, and t, the
 means and variances of its share of the batch: update.hbm works on a piece of these arrays and does not know the model.
-p<i>, g<i>, b<i>, t<i> are single tensors; those of stats are numbered on after params.
+p<i>, g<i>, b<i>, t<i> are single tensors; those of stats are numbered on after params. All 1-D ones come first in an array
+and are one tensor for grad and predict, named after the first of them.
 Tensors have 3 or 4 dimensions on the BPU: (512, 10) is (1, 512, 10) and a bias (10,) is (1, 1, 10). State and gradients of
 a 4-D parameter (O,C,h,w) are kept as (O,h,w,C), which is what the BPU works on; init.npz has PyTorch's order.
 """
