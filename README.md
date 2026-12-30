@@ -53,6 +53,7 @@ loss = t.step(x, y, lr=0.1)
 | [CIFAR-10 图像分类](examples/cnn) | 3 层卷积的小型 CNN | ✅ |
 | [CIFAR-10 上的 ResNet-18](examples/resnet) | ResNet-18，1117 万参数 | ✅ |
 | [VOC 上的目标检测](examples/yolo) | YOLOv5n 大小的检测网络，179 万参数 | ✅ |
+| [CIFAR-10 上的 ViT](examples/vit) | 4 层 Vision Transformer，180 万参数 | ✅ |
 
 ## 快速开始
 

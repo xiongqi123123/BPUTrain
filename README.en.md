@@ -53,6 +53,7 @@ The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [m
 | [CIFAR-10 image classification](examples/cnn/README.en.md) | small CNN with 3 convolutions | ✅ |
 | [ResNet-18 on CIFAR-10](examples/resnet/README.en.md) | ResNet-18, 11.17 million parameters | ✅ |
 | [Object detection on VOC](examples/yolo/README.en.md) | A detector of the size of YOLOv5n, 1.79 million parameters | ✅ |
+| [ViT on CIFAR-10](examples/vit/README.en.md) | A 4-layer Vision Transformer, 1.80 million parameters | ✅ |
 
 ## Quick start
 
