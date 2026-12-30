@@ -251,11 +251,13 @@ def reject():
         ("bernoulli", nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.5), nn.Linear(16, 4)), ce, x),
         ("randn_like", Noise(16, 4), ce, x),
         ("0.weight", frozen, ce, x),
+        ("native::MaxPool", nn.Sequential(nn.MaxPool2d(2, 1, dilation=2), nn.Flatten(), nn.Linear(4, 4)), ce,  # on the CPU
+         x.reshape(8, 1, 4, 4)),
         ("MSELoss", mlp(16, 16, 4), nn.MSELoss(), x),
     ):
         try:
             bt.compile(model, loss=loss, optimizer=bt.SGD(), example=(x, y), out="/tmp/reject")
-        except NotImplementedError as e:
+        except RuntimeError as e:  # NotImplementedError is one
             assert want in str(e), e
             print(f"OK rejected: {e}")
         else:

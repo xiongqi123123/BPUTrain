@@ -1,9 +1,10 @@
 """HBIR graph -> HBM file."""
 
 import os
+import re
 import tempfile
 
-from hbdk4.compiler import compile, convert, leap, link, load, save, statistics
+from hbdk4.compiler import compile, convert, leap, link, load, save
 from hbdk4.compiler.extra_apis import llm_convert
 from hbdk4.compiler.utils import default
 
@@ -26,7 +27,9 @@ def build(graph, inputs, outputs, path, target, jobs):
         m = llm_convert(m, march=target.march, rmsnorm_version="cuda_hp", softmax_version="skip")
         m._use_f16_quant_dequant_on_vae_always = True
         m = convert(m, march=target.march, enable_vpu=True, enable_spu=False)
-        if cpu := sorted({str(k) for s in statistics(m) for k in s if "hbtl" in str(k)}):
+        # after convert, what is left for the CPU are the operators hbtl.*; statistics() finds them as well, but takes minutes
+        # for a large graph
+        if cpu := sorted(map(" ".join, set(re.findall(r'(hbtl\.\w+)(?:.*signature = "([\w:]+))?', str(m.module))))):
             raise RuntimeError(f"{path}: these ops would run on the CPU: {cpu}")
         # hbdk4 prints its messages through Python, but compile() keeps the GIL: one from a worker thread hangs forever.
         # Without this handler they go straight to stderr.
