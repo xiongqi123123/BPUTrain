@@ -28,7 +28,8 @@ def _conv(x, w, first, size, stride, dilation, groups, turned=False):
     n, (o, kh, kw, c) = x.type.shape[0], w.type.shape
     # the rows of the kernel become channels, and its columns too if there are too many for mac or if the images are tiny
     tiny = size[0] * size[1] <= TINY
-    wide = kw > WIDEST or tiny
+    # and hbdk4 crashes on groups with both stride and dilation in b30.conv2d
+    wide = kw > WIDEST or tiny or groups > 1 and min(stride[1], dilation[1]) > 1
     rows, columns = ([f + i * d for i in range(k)] for f, d, k in zip(first, dilation, (kh, kw if wide else 1)))
     if turned:  # what becomes channels only needs another order of x
         rows.reverse(), columns.reverse()

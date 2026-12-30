@@ -170,7 +170,11 @@ CASES = {
         v, weight=u[:, :, 1:4].tanh(), dilation=2, padding="same")[..., 1:4],
     "convolution, padding left and right": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), padding=(0, 1)),
     "convolution, padding left": lambda x, y, u, v: F.conv2d(x, y[:, :, :3, :3].tanh(), stride=(1, 2), padding=(0, 1)),
+    "convolution, stride and dilation": lambda x, y, u, v: F.conv2d(
+        x[..., :7], v.flatten()[:216].view(8, 3, 3, 3).tanh(), None, (3, 2), 1, 2, 2),
     "convolution of large images": lambda x, y, u, v: F.conv2d(F.interpolate(x, scale_factor=17), v.tanh().view(16, 6, 5, 1)),
+    "convolution, stride and dilation of columns, groups": lambda x, y, u, v: F.conv2d(
+        F.interpolate(x, scale_factor=5), v.flatten()[:216].view(8, 3, 3, 3).tanh(), None, (1, 2), 1, (1, 2), 2),
     "convolution, x > 0": uneven(lambda x, v: F.conv2d(x, v.view(16, 6, 5, 1))),
     "convolution, x > 0, groups": uneven(lambda x, v: F.conv2d(x, v.view(30, 2, 2, 4), None, (2, 1), 3, (1, 2), 3)),
     "convolution, x > 0, large": uneven(lambda x, v: F.conv2d(
