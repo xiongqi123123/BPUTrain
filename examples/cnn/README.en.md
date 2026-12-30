@@ -17,7 +17,7 @@ Without `hbdk4-compiler`, download the compiled `cnn_train-rdk-s600.tar.gz` from
 | | 15 epochs (11715 steps) | Per step | Accuracy after 15 epochs | CPU used |
 | --- | --- | --- | --- | --- |
 | CPU: RDK S600, 18 cores | 447.3 s | 38.2 ms | 80.08% | 11.4 cores |
-| **BPU: RDK S600, 4 BPU cores** | **23.4 s** | **2.0 ms** | 79.92% | 1.5 cores |
+| **BPU: RDK S600, 4 BPU cores** | **21.8 s** | **1.9 ms** | 79.92% | 1.6 cores |
 | GPU: one NVIDIA A800 80GB | 20.8 s | 1.8 ms | 79.97% | 1.1 cores |
 
 One run each, with the same initial weights and the same batches. The CPU and GPU run PyTorch in f32. Times include batch preparation and mirroring, but not the test after each epoch.
