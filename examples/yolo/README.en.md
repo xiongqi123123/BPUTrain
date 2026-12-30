@@ -6,7 +6,7 @@ A detector of the size of YOLOv5n with 1.79 million parameters: a CSP backbone, 
 
 ```bash
 pip install pillow                           # x86 host and board: to read the images
-python3 compile.py yolo_train $(nproc)       # x86 host: compile, about 2 hours with 64 threads
+python3 compile.py yolo_train $(nproc)       # x86 host: compile, about 1.5 hours with 48 threads
 python3 train.py yolo_train voc              # board: train, weights are saved as yolo.npz
 ```
 

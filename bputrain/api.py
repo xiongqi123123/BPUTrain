@@ -46,6 +46,7 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1, clip_gr
     Divide by what depends on the whole batch, such as the number of objects, when you prepare y.
     The BPU computes loss_scale * loss, for gradients that f16 cannot hold otherwise (below 6e-5); the training is the same.
     clip_grad_norm: as torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm) before every update.
+    jobs: threads of the compiler. Two of its processes run at the same time, and each uses this many.
     """
     import torch
     from torch import nn

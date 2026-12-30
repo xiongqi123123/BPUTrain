@@ -97,7 +97,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `optimizer`: see [Support](#support). Parameters can be in groups as in PyTorch, e.g. no weight decay for biases and normalization layers: `bt.SGD([{"params": decay}, {"params": rest, "weight_decay": 0}], momentum=0.9, weight_decay=5e-4)`. A group may set its own `weight_decay` and `lr_scale`; its learning rate is the `lr` of `step` times `lr_scale`. Parameters with `lr_scale=0` stay as they are, to freeze some of them in fine-tuning, but that does not make training faster.
 - `example`: one batch of inputs and labels, used only for its shapes. The labels are a tensor or a list of tensors. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all. `BatchNorm` normalizes the share of each core on its own, like multi-GPU training in PyTorch by default.
 - `out`: output directory of the training package.
-- `jobs`: number of compiler threads.
+- `jobs`: number of compiler threads. Two compiler processes run at the same time, and each uses this many.
 - `loss_scale`: the BPU computes `loss_scale × loss` and divides again when it updates the weights and returns the loss, so the training is the same. f16 is inaccurate for gradients below 6e-5; a value like 1024 helps.
 - `clip_grad_norm`: clips the gradients by their total norm before every update, like `torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm)` at every step.
 

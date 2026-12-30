@@ -5,7 +5,7 @@
 A standard ResNet-18 with 11.17 million parameters. As usual on CIFAR, its first layer is a 3×3 convolution without pooling. Batch 64, SGD (momentum 0.9, weight decay 0.0005), a learning rate that rises to 0.1 and falls to 0, and randomly shifted and mirrored images. Fifteen epochs from random weights reach about 92% test accuracy. The network is defined in [`model.py`](model.py).
 
 ```bash
-python3 compile.py resnet_train $(nproc)                  # x86 host: compile, about 30 minutes with 64 threads
+python3 compile.py resnet_train $(nproc)                  # x86 host: compile, about 25 minutes with 32 threads
 curl -fO https://dataset.bj.bcebos.com/cifar/cifar-10-python.tar.gz
 python3 train.py resnet_train cifar-10-python.tar.gz      # board: train, weights are saved as resnet.npz
 ```

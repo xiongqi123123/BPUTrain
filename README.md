@@ -97,7 +97,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 - `optimizer`：见[支持范围](#支持范围)。可以像 PyTorch 那样分组，例如偏置和归一化层不做权重衰减：`bt.SGD([{"params": decay}, {"params": rest, "weight_decay": 0}], momentum=0.9, weight_decay=5e-4)`。每组可以另设 `weight_decay` 和 `lr_scale`，这一组的学习率是 `step` 的 `lr` 乘 `lr_scale`；`lr_scale=0` 的参数保持不变，可以在微调时冻结一部分，但训练不会因此变快。
 - `example`：一个 batch 的输入和标签，只用来确定形状。标签是一个张量或一组张量。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
 - `out`：训练包的输出目录。
-- `jobs`：编译线程数。
+- `jobs`：编译线程数。编译时有两个进程同时运行，各用这么多线程。
 - `loss_scale`：BPU 上算的是 `loss_scale × loss`，返回 loss 和更新权重时再除掉，训练结果不变。梯度小于 6e-5 时 f16 存不准，可以设成 1024 之类的数。
 - `clip_grad_norm`：每步更新前按总范数裁剪梯度，和每步调用 `torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm)` 相同。
 

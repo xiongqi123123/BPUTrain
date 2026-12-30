@@ -468,11 +468,12 @@ def reject():
     def update(**opt):  # the update graph that compile makes
         seen = {}
 
-        def build(graph, inputs, outputs, path, *_):
-            seen[graph.__name__] = str(leap.leap_export(graph, *(leap.TensorType(s, leap.float16) for s in inputs.values()),
-                                                        name="m").module.module)
+        def build_all(tasks, *_):
+            for graph, inputs, *_ in tasks:
+                seen[graph.__name__] = str(leap.leap_export(
+                    graph, *(leap.TensorType(s, leap.float16) for s in inputs.values()), name="m").module.module)
 
-        with mock.patch("bputrain.compiler.build", build):
+        with mock.patch("bputrain.compiler.build_all", build_all):
             bt.compile(m, ce, bt.SGD(**opt), (x, y), "/tmp/r")
         return seen["update"]
 

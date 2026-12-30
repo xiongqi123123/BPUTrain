@@ -5,7 +5,7 @@
 标准的 ResNet-18，第一层按 CIFAR 的惯例改成不带池化的 3×3 卷积，共 1117 万个参数。batch 64，SGD（动量 0.9，权重衰减 0.0005），学习率先升到 0.1 再降到 0，图片随机平移和左右翻转。从随机权重开始训练 15 轮，测试准确率约 92%。网络定义在 [`model.py`](model.py)。
 
 ```bash
-python3 compile.py resnet_train $(nproc)                  # x86 主机：编译，64 线程约 30 分钟
+python3 compile.py resnet_train $(nproc)                  # x86 主机：编译，32 线程约 25 分钟
 curl -fO https://dataset.bj.bcebos.com/cifar/cifar-10-python.tar.gz
 python3 train.py resnet_train cifar-10-python.tar.gz      # 板子：训练，权重存为 resnet.npz
 ```

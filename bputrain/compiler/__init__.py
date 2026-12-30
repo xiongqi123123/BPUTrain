@@ -14,7 +14,7 @@ import numpy as np
 from hbdk4.compiler.ops import hbir
 
 from ..targets import TARGETS
-from .build import build
+from .build import build_all
 from .dropout import draws
 from .ops import lift, lower, nchw, nhwc, stored
 from .ops.base import const
@@ -164,7 +164,7 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
     parts = {f"{k}core{c}": s for k, s in sums.items() for c in each}
     whole = {**{k + i: s for k, s in kinds.items() for i in "01"}, **{f"{k}{c}": s for k, s in sums.items() for c in each},
              **{k + "0": piece for k in fixed}}  # these do not change: one buffer, see runtime.cc
-    for graph, inputs, outputs in (
+    graphs = (
         (grad, {**data, **{f"y{i}": lift(y.shape) for i, y in enumerate(ys)}, **weights,
                 **({"noise": [1, 1, sum(n for n, _ in noise)]} if noise else {})},
          ["loss", *(f"g{n[1:]}" for n in weights), *(f"t{n[1:]}" for n in running)]),
@@ -174,9 +174,9 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, groups=
          [k + "_n" for k in kinds] + ["done"]),
         (predict, {**data, **weights, **running}, [f"out{i}" for i in range(len(outs))]),
         (hold, {k: [1, cores * rows, width] for k, (_, rows, width) in whole.items()}, ["held"]),
-    ):
-        build(graph, inputs, outputs, os.path.join(out, graph.__name__ + ".hbm"), target, jobs,
-              () if "x" in given else ("x",))
+    )
+    integers = () if "x" in given else ("x",)
+    build_all([(g, i, o, os.path.join(out, g.__name__ + ".hbm"), integers) for g, i, o in graphs], target, jobs)
 
     init = {}
     for (kind, rest), tensors, first in ((("p", "r"), params, 0), (("b", "e"), stats, len(params))):

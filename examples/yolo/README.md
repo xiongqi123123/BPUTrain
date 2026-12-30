@@ -6,7 +6,7 @@
 
 ```bash
 pip install pillow                           # x86 主机和板子都要：读图片
-python3 compile.py yolo_train $(nproc)       # x86 主机：编译，64 线程约 2 小时
+python3 compile.py yolo_train $(nproc)       # x86 主机：编译，48 线程约 1.5 小时
 python3 train.py yolo_train voc              # 板子：训练，权重存为 yolo.npz
 ```
 
