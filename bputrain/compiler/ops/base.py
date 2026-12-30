@@ -9,6 +9,8 @@ OPS = {}  # aten name -> (function, whether it takes the fx node first)
 
 def op(name, node=False):
     def register(f):
+        if name in OPS:
+            raise ValueError(f"{name} is registered twice")
         OPS[name] = f, node
         return f
 
