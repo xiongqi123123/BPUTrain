@@ -5,6 +5,8 @@
 
     t = bt.Trainer("mnist_train")
     loss = t.step(x, y, lr=0.1)     # x: (batch, ...) floats, y: (batch,) class indices; batch is fixed by bt.compile
+    for x, y in bt.prefetch(batches):       # prepares the next batch while the BPU works
+        loss = t.step(x, y, lr=0.1)
     logits = t.predict(x)           # any number of samples
     t.save("mnist.npz")             # float32, keyed and shaped like model.state_dict()
     t.load("mnist.npz")             # the optimizer restarts from zero, e.g. momentum
@@ -15,7 +17,9 @@ share is the training package, described in targets.py.
 
 import copy
 import json
+import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -26,7 +30,8 @@ from .targets import FORMAT, TARGETS
 def compile(model, loss, optimizer, example, out, jobs=16):
     """Turn a PyTorch model into a training package in directory out. Needs torch and hbdk4.
 
-    Training starts from the current weights of model. example is one batch (x, y), used for its shapes only.
+    Training starts from the current weights of model. example is one batch (x, y), used for its shapes only. The cores of
+    the BPU share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600.
     """
     from torch import nn
 
@@ -35,7 +40,7 @@ def compile(model, loss, optimizer, example, out, jobs=16):
     if type(loss) is not nn.CrossEntropyLoss or loss.weight is not None or loss.label_smoothing:
         raise NotImplementedError(f"loss {loss}: only a plain nn.CrossEntropyLoss() is supported")
     if not isinstance(optimizer, compiler.Optimizer):
-        raise NotImplementedError(f"optimizer {optimizer}: use one of bputrain, such as bt.SGD")
+        raise NotImplementedError(f"optimizer {optimizer}: use one of bputrain, such as bt.SGD or bt.Adam")
     if frozen := [n for n, p in model.named_parameters() if not p.requires_grad]:
         raise NotImplementedError(f"frozen parameters are not supported: {frozen}")
     x, y = example[0].detach().float().cpu(), example[1].cpu()
@@ -48,6 +53,16 @@ def compile(model, loss, optimizer, example, out, jobs=16):
     compiler.write_package(model, loss.reduction, optimizer, x, y, classes, out, jobs)
 
 
+def prefetch(batches):
+    """Yields what the iterable batches yields, while a thread already prepares the next one: the BPU need not wait."""
+    batches, end = iter(batches), object()
+    with ThreadPoolExecutor(1) as thread:
+        later = thread.submit(next, batches, end)
+        while (now := later.result()) is not end:
+            later = thread.submit(next, batches, end)
+            yield now
+
+
 class Trainer:
     """Trains a package written by compile(). Needs numpy, g++ and the board's hobot libraries."""
 
@@ -57,11 +72,13 @@ class Trainer:
         with open(os.path.join(path, "meta.json")) as f:
             self.meta = json.load(f)
         if self.meta.get("format", 1) != FORMAT:
-            raise RuntimeError(f"{path} has format {self.meta.get('format', 1)}, this bputrain reads {FORMAT}: compile it again")
-        self._session = Session(*(os.path.join(path, f) for f in ("step.hbm", "predict.hbm")), TARGETS[self.meta["target"]])
+            raise RuntimeError(f"{path} has format {self.meta.get('format', 1)}, this bputrain reads {FORMAT}: "
+                               "compile it again")
+        self._session = Session(path, TARGETS[self.meta["target"]], self.meta["offsets"], self.meta["cores"])
         with np.load(os.path.join(path, "init.npz")) as init:
             for k in init.files:
                 self._session.write(k, init[k])
+        self._steps = 0  # since the optimizer started from zero
 
     def step(self, x, y, lr):
         """One training step; returns the loss before it, reduced as the nn.CrossEntropyLoss given to compile()."""
@@ -69,6 +86,10 @@ class Trainer:
         if list(x.shape) != self.meta["x"] or y.shape != x.shape[:1] or y.dtype.kind not in "iu":
             raise ValueError(f"expected x {self.meta['x']} and one integer label per sample, got x {list(x.shape)}, "
                              f"y {list(y.shape)} {y.dtype}")
+        self._steps += 1
+        if self.meta.get("betas"):  # Adam: bias correction, and s in optim/adam.py is sqrt(v / (1 - b2))
+            b1, b2 = self.meta["betas"]
+            lr *= math.sqrt((1 - b2**self._steps) / (1 - b2)) / (1 - b1**self._steps)
         return self._session.step(x, np.ascontiguousarray(y, np.int64), lr) * self.meta["loss_scale"]
 
     def predict(self, x):
@@ -105,6 +126,7 @@ class Trainer:
             self._session.write(f"r{i}", new[name] - p)
             for slot in self.meta["slots"]:
                 self._session.write(f"{slot}{i}", np.zeros_like(p))
+        self._steps = 0
 
     def close(self):
         """Free the BPU memory; also happens when the object is garbage collected."""

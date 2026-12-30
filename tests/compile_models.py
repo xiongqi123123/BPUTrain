@@ -42,26 +42,67 @@ class Scalar(nn.Module):  # arithmetic with plain numbers
         return self.b(nn.functional.relu(self.a(x * 0.5 - 0.1)) * 1.5 + 0.25)
 
 
-MODELS = {  # model, input shape, batch, classes, momentum
+def cnn(channels, size, classes):
+    m = [l for a, b in zip(channels, channels[1:]) for l in (nn.Conv2d(a, b, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2))]
+    return nn.Sequential(*m, nn.Flatten(), nn.Linear(channels[-1] * (size >> len(channels) - 1) ** 2, classes))
+
+
+class Kernels(nn.Module):  # other kernel sizes and paddings, no bias, a skip connection between images, a 4-D constant
+    def __init__(self):
+        super().__init__()
+        self.a, self.b, self.c = nn.Conv2d(2, 8, 5, padding=2), nn.Conv2d(8, 8, 1, bias=False), nn.Conv2d(8, 6, (3, 2))
+        self.pool, self.out = nn.MaxPool2d((2, 3)), nn.Linear(6 * 5 * 5, 5)
+
+    def forward(self, x):
+        h = nn.functional.relu(self.a(x - torch.tensor([0.1, 0.2]).reshape(1, 2, 1, 1)))
+        return self.out(self.pool(nn.functional.relu(self.c(h + self.b(h)))).flatten(1))
+
+
+def windows():  # what ResNet and MobileNet use: strides, overlapping pooling, dilation, groups, depthwise
+    return nn.Sequential(nn.Conv2d(3, 16, 3, stride=2, padding=1), nn.ReLU(), nn.MaxPool2d(3, 2, 1),
+                         nn.Conv2d(16, 16, 3, padding=2, dilation=2, groups=4), nn.ReLU(),
+                         nn.Conv2d(16, 16, 3, padding=1, groups=16), nn.ReLU(), nn.Conv2d(16, 32, 1, stride=2), nn.ReLU(),
+                         nn.Flatten(), nn.Linear(32 * 4 * 4, 10))
+
+
+def late():  # late in training: sure of class 0, and check makes that the right answer, so all gradients are tiny
+    m = mlp(784, 256, 10)
+    m[-1].bias.data[0] = 7
+    return m
+
+
+MODELS = {  # model, input shape, batch, classes, momentum or "adam"
     "mnist": (lambda: mlp(784, 1024, 1024, 10), (784,), 512, 10, 0.9),
     "small": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9),
     "deep": (lambda: mlp(784, 512, 512, 512, 512, 10), (784,), 256, 10, 0.9),
     "nobias": (lambda: mlp(784, 512, 10, bias=False), (784,), 512, 10, 0.0),
-    "residual": (Residual, (10, 10), 100, 7, 0.9),
-    "scalar": (Scalar, (100,), 64, 5, 0.9),
+    "residual": (Residual, (10, 10), 50, 7, 0.9),  # a batch for two cores
+    "scalar": (Scalar, (100,), 63, 5, 0.9),  # for one core
+    "adam": (lambda: mlp(784, 256, 10), (784,), 128, 10, "adam"),
+    "late": (late, (784,), 128, 10, 0.9),
+    "conv": (lambda: cnn((1, 8, 16), 16, 10), (1, 16, 16), 32, 10, 0.9),
+    "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
+    "windows": (windows, (3, 32, 32), 32, 10, 0.9),
+    "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
 }
 
 
 def check(name, out):
     make, shape, batch, classes, mom = MODELS[name]
+    adam = mom == "adam"
+    lr = 1e-3 if adam else LR
     torch.manual_seed(0)
     model, d = make(), os.path.join(out, name)
     x = (torch.rand(8, batch, *shape) * (torch.rand(8, batch, *shape) < 0.2)).half().float()
     y = (x.flatten(2) @ torch.randn(int(np.prod(shape)), classes)).argmax(-1)  # learnable labels
-    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.SGD(momentum=mom), example=(x[0], y[0]), out=d)
+    if name == "late":
+        y[:] = 0
+    bt.compile(model, loss=nn.CrossEntropyLoss(), optimizer=bt.Adam() if adam else bt.SGD(momentum=mom),
+               example=(x[0], y[0]), out=d)
 
-    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=LR, logits=model(x[0]).detach().numpy())
-    opt, losses = torch.optim.SGD(model.parameters(), lr=LR, momentum=mom), []
+    ref = dict(x=x.numpy().astype(np.float16), y=y.numpy(), lr=lr, logits=model(x[0]).detach().numpy())
+    ps, losses = model.parameters(), []
+    opt = torch.optim.Adam(ps, lr) if adam else torch.optim.SGD(ps, lr, momentum=mom)
     for i in range(STEPS):
         opt.zero_grad()
         l = nn.functional.cross_entropy(model(x[i % 8]), y[i % 8])
@@ -84,6 +125,10 @@ def reject():
     for want, model, loss, x in (
         ("gelu", nn.Sequential(nn.Linear(16, 16), nn.GELU(), nn.Linear(16, 4)), ce, x),
         ("convolution", nn.Sequential(nn.Conv1d(2, 4, 3), nn.Flatten(), nn.Linear(24, 4)), ce, x.reshape(8, 2, 8)),
+        ("transposed", nn.Sequential(nn.ConvTranspose2d(1, 1, 1), nn.Flatten(), nn.Linear(16, 4)), ce,
+         x.reshape(8, 1, 4, 4)),
+        ("ceil_mode", nn.Sequential(nn.MaxPool2d(3, 1, ceil_mode=True), nn.Flatten(), nn.Linear(4, 4)), ce,
+         x.reshape(8, 1, 4, 4)),
         ("0.weight", frozen, ce, x),
         ("MSELoss", mlp(16, 16, 4), nn.MSELoss(), x),
     ):

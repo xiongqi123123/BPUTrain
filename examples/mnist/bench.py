@@ -64,9 +64,8 @@ if __name__ == "__main__":
             order = rng.permutation(len(x))
             if kind == "cuda":
                 order = torch.from_numpy(order).cuda()
-            for i in range(0, len(x) - BATCH + 1, BATCH):
-                b = order[i:i + BATCH]
-                step(x[b], y[b])
+            for xb, yb in bt.prefetch((x[b], y[b]) for b in order[:len(x) // BATCH * BATCH].reshape(-1, BATCH)):
+                step(xb, yb)
             sync()
             wall, busy = wall + time.perf_counter() - t, busy + time.process_time() - c
             acc = accuracy()

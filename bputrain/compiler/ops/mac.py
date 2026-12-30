@@ -1,0 +1,49 @@
+"""Multiply and accumulate: int8 times int8, where both sides change at every step. Everything with weights ends here.
+
+hbir only has a convolution for constant weights. The instruction below it, b30.conv2d, also takes changing ones if the
+kernel is one row of at most WIDEST pixels, so it is used directly; hbir's own matrix product becomes the same.
+"""
+
+import numpy as np
+from hbdk4.compiler import ir
+from hbdk4.compiler.dialects import b30
+from hbdk4.compiler.ops import hbir, qnt
+from hbdk4.compiler.ops.common import create_array_attr as array
+from hbdk4.compiler.ops.common import create_attr, get_loc_or_create_from_frames, get_value_or_create_const
+
+from .base import const, transpose
+
+WIDEST = 5
+
+
+def quantize(x):
+    """f16 (B,M,K) -> int8, and for every row the largest |value|, which became 127."""
+    top = hbir.max(hbir.reduce_max(hbir.abs(x), [-1]), const(2.0**-14))
+    return qnt.quantize(hbir.mul(x, hbir.reciprocal(top)), np.float32([1 / 127]), np.int64([0]),
+                        output_type=ir.IntegerType.get_signed(8)), top
+
+
+def mac(x, w, stride=1, dilation=1, groups=1):
+    """x (N,H,W,C) * w (O,1,kw,C/groups), int8 -> (N,H,W',O) in f16, as if the 127 of quantize were 1."""
+    (n, h, width, _), (o, _, kw, c) = x.type.shape, w.type.shape
+    y = ir.RankedTensorType.get([n, h, (width - dilation * (kw - 1) - 1) // stride + 1, o], ir.F16Type.get())
+    scale = get_value_or_create_const(np.tile(np.float32([[0, 1 / 127**2, 0]]), (o, 1)))  # bias, scale, unused
+    split = dict(groupSize=array([c, o // groups])) if groups > 1 else {}
+    return b30.Conv2dOp(y, x, w, scale, array([1, kw]), stride=array([1, stride]), dilation=array([1, dilation]),
+                        pad=array([0] * 4), padValue=create_attr(0), relu=create_attr(False), instanceId=create_attr(-1),
+                        loc=get_loc_or_create_from_frames(None), **split).results[0]
+
+
+def product(a, bt):
+    """a (B,M,K) @ bt (B,N,K)^T in f16, both from quantize."""
+    (a, ta), (b, tb) = a, bt
+    (g, m, k), n = a.type.shape, b.type.shape[1]
+    if g > 1:
+        a = transpose(a, [1, 0, 2])
+    y = mac(hbir.reshape(a, [1, 1, m, g * k]), hbir.reshape(b, [g * n, 1, 1, k]), groups=g)
+    y = transpose(hbir.reshape(y, [m, g, n]), [1, 0, 2]) if g > 1 else hbir.reshape(y, [1, m, n])
+    return hbir.mul(hbir.mul(y, ta), transpose(tb))
+
+
+def matmul(a, bt):
+    return product(quantize(a), quantize(bt))

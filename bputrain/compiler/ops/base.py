@@ -22,16 +22,26 @@ def value(n):
 
 
 def lift(shape):
-    if len(shape) > 3:
-        raise NotImplementedError(f"{len(shape)}-D tensor {tuple(shape)}: at most 3 dimensions are supported")
+    if len(shape) > 4:
+        raise NotImplementedError(f"{len(shape)}-D tensor {tuple(shape)}: at most 4 dimensions are supported")
     return [1] * (3 - len(shape)) + list(shape)
 
 
 def const(v):
     v = np.asarray(v, np.float16)
-    v = v.reshape(lift(v.shape))
-    return v[:1, :1, :1] if (v == v.flat[0]).all() else v
+    if (v == v.flat[0]).all():
+        return v.reshape(-1)[:1].reshape(1, 1, 1)
+    return v.transpose(0, 2, 3, 1) if v.ndim == 4 else v.reshape(lift(v.shape))
 
 
-def transpose(x):
-    return hbir.transpose(x, [0, 2, 1])
+def nhwc(x):
+    """PyTorch's order of a 4-D tensor -> the order used by the operators here; others stay as they are."""
+    return hbir.transpose(x, [0, 2, 3, 1]) if len(x.type.shape) == 4 else x
+
+
+def nchw(x):
+    return hbir.transpose(x, [0, 3, 1, 2]) if len(x.type.shape) == 4 else x
+
+
+def transpose(x, dims=(0, 2, 1)):
+    return hbir.transpose(x, list(dims))

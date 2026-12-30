@@ -1,6 +1,6 @@
-// Board side of bputrain (C ABI, called from session.py): runs step.hbm and predict.hbm with all training state in BPU
-// memory. Every state tensor has two buffers: a step reads one, writes the other, then they swap, so weights are never
-// copied. The CPU only touches a state buffer in bt_state.
+// Board side of bputrain (C ABI, called from session.py): runs the HBMs of a package, see targets.py, on all cores at once,
+// with all training state in BPU memory. Every state array has two buffers: a step reads one, writes the other, then they
+// swap, so weights are never copied. The CPU only touches them in bt_state.
 #include <hobot/dnn/hb_dnn.h>
 
 #include <algorithm>
@@ -24,7 +24,8 @@ struct Model {
   hbDNNHandle_t handle = nullptr;
   std::vector<std::string> in, out;
   std::map<std::string, hbDNNTensorProperties> prop;
-  hbUCPTaskHandle_t last = nullptr;  // the previous task, see Trainer::run
+  std::vector<hbUCPTaskHandle_t> last;  // the previous tasks, see Trainer::run
+  std::vector<std::array<std::vector<hbDNNTensor>, 2>> tensors[2];  // [Trainer::cur][core]: inputs, outputs
 
   void load(const char *path) {
     check(hbDNNInitializeFromFiles(&packed, &path, 1), std::string("loading ") + path);
@@ -62,41 +63,58 @@ struct Model {
   }
 };
 
+constexpr int64_t kAlign = 256;  // bytes, of what starts inside a buffer
+
 struct Trainer {
-  Model step, predict;
-  std::map<std::string, std::array<hbUCPSysMem, 2>> mem;  // state: both used; x, y, lr, loss, out: only [0]
-  std::map<std::string, int64_t> bytes;
+  Model grad, update, predict, hold;
+  const std::vector<int64_t> offsets;  // where each parameter starts in the state, counted in f16
+  const int cores;
+  // x, y, lr, and one of loss, done, out, held for each model; g0, g1, ... the gradients of each core;
+  // p0, p1, r0, r1, ... the two buffers of the state
+  std::map<std::string, hbUCPSysMem> mem;
+  std::map<std::string, int64_t> stride;  // of x, y, lr, loss, done, out, held: bytes from the part of one core to the next
+  int64_t piece = 0, total = 0;           // bytes of the state: updated by one core, all
   int cur = 0;
 
-  void alloc(const std::string &name, int64_t size, int64_t aligned, int copies) {
+  void alloc(const std::string &name, int64_t size) {
     auto &m = mem[name];
-    bytes[name] = size;
-    for (int i = 0; i < copies; i++) {
-      check(hbUCPMallocCached(&m[i], std::max(size, aligned), 0), "allocating " + name);
-      std::memset(m[i].virAddr, 0, m[i].memSize);
-      check(hbUCPMemFlush(&m[i], HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
-    }
+    check(hbUCPMallocCached(&m, size, 0), "allocating " + name);
+    std::memset(m.virAddr, 0, m.memSize);
+    check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   }
 
-  static bool is_data(const std::string &n) { return n == "x" || n == "y" || n == "lr"; }
+  void alloc_data(const Model &m, const std::string &name) {
+    int64_t size = std::max<int64_t>(m.size(name), m.prop.at(name).alignedByteSize);
+    stride[name] = (size + kAlign - 1) / kAlign * kAlign;
+    alloc(name, stride[name] * cores);
+  }
 
-  Trainer(const char *step_hbm, const char *predict_hbm) {
+  Trainer(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
+          std::vector<int64_t> offsets, int cores)
+      : offsets(std::move(offsets)), cores(cores) {
     try {
-      step.load(step_hbm);
+      grad.load(grad_hbm);
+      update.load(update_hbm);
       predict.load(predict_hbm);
-      for (auto &n : step.in) alloc(n, step.size(n), step.prop[n].alignedByteSize, is_data(n) ? 1 : 2);
-      for (auto &n : step.out) {
-        if (n == "loss") {
-          alloc(n, step.size(n), step.prop[n].alignedByteSize, 1);
-        } else if (n.size() < 3 || !bytes.count(n.substr(0, n.size() - 2)) ||
-                   bytes[n.substr(0, n.size() - 2)] != step.size(n)) {
-          throw std::runtime_error("step.hbm: output " + n + " does not match an input");
-        }
-      }
-      for (auto &n : predict.in)
-        if (!bytes.count(n) || bytes[n] != predict.size(n))
-          throw std::runtime_error("predict.hbm does not match step.hbm at " + n);
-      alloc("out", predict.size("out"), predict.prop["out"].alignedByteSize, 1);
+      hold.load(hold_hbm);
+      piece = update.size("p"), total = piece * cores;
+      for (auto n : {"x", "y", "loss"}) alloc_data(grad, n);
+      alloc_data(predict, "out");
+      alloc_data(hold, "held");
+      alloc_data(update, "done");
+      alloc_data(update, "lr");
+      stride["lr"] = 0;  // the same for all
+      for (auto &n : hold.in) alloc(n, total);
+      for (auto *m : {&grad, &update, &predict, &hold})
+        for (int c = 0; c < cores; c++)
+          for (auto &p : m->prop)
+            if (place(*m, p.first, c).memSize < static_cast<uint64_t>(m->size(p.first)))
+              throw std::runtime_error("the HBMs of the package do not match at " + p.first);
+      // A task maps its tensors for its BPU core. One that reaches beyond a range already mapped, as parameters and pieces
+      // of the state do to each other, makes the task fail without an error. These tasks map the arrays as a whole, and
+      // they are not released before the Trainer, so all that follows lies within. Neither may a tensor start where one
+      // of another core does, see write_package in compiler/.
+      run(hold);
     } catch (...) {
       release();
       throw;
@@ -105,53 +123,94 @@ struct Trainer {
   ~Trainer() { release(); }
 
   void release() {
-    for (auto *m : {&step, &predict})
-      if (m->last) hbUCPReleaseTask(m->last), m->last = nullptr;
+    for (auto *m : {&grad, &update, &predict, &hold}) {
+      for (auto t : m->last) hbUCPReleaseTask(t);
+      m->last.clear();
+    }
     for (auto &m : mem)
-      for (auto &b : m.second)
-        if (b.virAddr) hbUCPFree(&b);
+      if (m.second.virAddr) hbUCPFree(&m.second);
     mem.clear();
-    for (auto *m : {&step, &predict})
+    for (auto *m : {&grad, &update, &predict, &hold})
       if (m->packed) hbDNNRelease(m->packed), m->packed = nullptr;
   }
 
-  void run(Model &m) {
-    std::vector<hbDNNTensor> in, out;
-    for (auto &n : m.in) in.push_back({mem.at(n)[is_data(n) ? 0 : cur], m.prop.at(n)});
-    for (auto &n : m.out) {
-      bool plain = n == "loss" || n == "out";
-      out.push_back({plain ? mem.at(n)[0] : mem.at(n.substr(0, n.size() - 2))[1 - cur], m.prop.at(n)});
-    }
-    hbUCPTaskHandle_t task = nullptr;
-    check(hbDNNInferV2(&task, out.data(), in.data(), m.handle), "hbDNNInferV2");
-    hbUCPSchedParam p;
-    HB_UCP_INITIALIZE_SCHED_PARAM(&p);
-    p.backend = HB_UCP_BPU_CORE_ANY;
-    int32_t code = hbUCPSubmitTask(task, &p);
-    if (!code) code = hbUCPWaitTaskDone(task, 0);
-    // Releasing a task unmaps its buffers from the BPU unless another task still holds them. Mapping them anew for
-    // every step costs up to 4 ms, so each task is kept until the next one has run.
-    if (m.last) hbUCPReleaseTask(m.last);
-    m.last = task;
-    check(code, "BPU task");
+  // the rest of a buffer from an offset on
+  hbUCPSysMem part(const std::string &name, int64_t offset) const {
+    hbUCPSysMem m = mem.at(name);
+    if (offset < 0 || offset >= static_cast<int64_t>(m.memSize)) throw std::runtime_error(name + ": offset out of range");
+    return {m.phyAddr + offset, static_cast<char *>(m.virAddr) + offset, m.memSize - offset};
   }
 
+  hbUCPSysMem state(char kind, int i) const { return part({kind, char('0' + cur)}, offsets.at(i) * 2); }
+
+  // where core c finds a tensor of a model, by the names in targets.py
+  hbUCPSysMem place(const Model &m, const std::string &n, int c) const {
+    if (stride.count(n)) return part(n, c * stride.at(n));
+    if (&m == &hold) return part(n, 0);
+    if (&m != &update) {
+      int i = std::stoi(n.substr(1));
+      return n[0] == 'g' ? part("g" + std::to_string(c), offsets.at(i) * 2) : state('p', i);
+    }
+    if (n.rfind("core", 0) == 0) return part("g" + n.substr(4), c * piece);
+    bool next = n.size() > 1;  // p_n
+    return part({n[0], char('0' + (next ? 1 - cur : cur))}, c * piece);
+  }
+
+  void run(Model &m) {
+    auto &tensors = m.tensors[cur];
+    if (tensors.empty()) {
+      tensors.resize(cores);
+      for (int c = 0; c < cores; c++) {
+        for (auto &n : m.in) tensors[c][0].push_back({place(m, n, c), m.prop.at(n)});
+        for (auto &n : m.out) tensors[c][1].push_back({place(m, n, c), m.prop.at(n)});
+      }
+    }
+    std::vector<hbUCPTaskHandle_t> tasks;
+    int32_t code = 0;
+    // a task can fail and still report success, so its result (loss, done, out or held) must overwrite this mark
+    constexpr uint32_t mark = 0xffffffff;  // starts with a NaN in f16 and f32
+    const auto &result = *std::find_if(m.out.begin(), m.out.end(), [&](const std::string &n) { return stride.count(n); });
+    write(result, [&](__fp16 *d, int) { std::memcpy(d, &mark, m.size(result) < 4 ? 2 : 4); });
+    for (int c = 0; c < cores && !code; c++) {
+      hbUCPTaskHandle_t task = nullptr;
+      hbUCPSchedParam p;
+      HB_UCP_INITIALIZE_SCHED_PARAM(&p);
+      p.backend = HB_UCP_BPU_CORE_0 << c;  // never ANY: what hold has mapped is only known to the core it ran on
+      code = hbDNNInferV2(&task, tensors[c][1].data(), tensors[c][0].data(), m.handle);
+      if (!code) code = hbUCPSubmitTask(task, &p);
+      if (!code) tasks.push_back(task);
+      else if (task) hbUCPReleaseTask(task);
+    }
+    // Releasing a task unmaps its buffers from the BPU unless another task still holds them. Mapping them anew for
+    // every step costs up to 4 ms, so tasks are kept until the next ones hold them. This also uses the time to wait.
+    for (auto t : m.last) hbUCPReleaseTask(t);
+    m.last = tasks;
+    for (auto t : tasks)
+      if (int32_t e = hbUCPWaitTaskDone(t, 0)) code = e;
+    check(code, "BPU task");
+    read(result, [&](const void *d, int c) {
+      if (!std::memcmp(d, &mark, m.size(result) < 4 ? 2 : 4))
+        throw std::runtime_error("the BPU task for " + result + " failed on core " + std::to_string(c));
+    });
+  }
+
+  // fill(first f16 number of a core's part, core)
   template <class F>
   void write(const std::string &name, F fill) {
-    auto &m = mem.at(name)[0];
-    fill(static_cast<__fp16 *>(m.virAddr));
-    check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
+    for (int c = 0; c < cores; c++) fill(static_cast<__fp16 *>(part(name, c * stride.at(name)).virAddr), c);
+    check(hbUCPMemFlush(&mem.at(name), HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   }
 
   void write_x(const float *x) {
-    int64_t n = bytes.at("x") / 2;
-    write("x", [&](__fp16 *d) { for (int64_t i = 0; i < n; i++) d[i] = x[i]; });
+    int64_t n = grad.size("x") / 2;
+    write("x", [&](__fp16 *d, int c) { for (int64_t i = 0; i < n; i++) d[i] = x[c * n + i]; });
   }
 
-  const void *read(const std::string &name) {
-    auto &m = mem.at(name)[0];
-    check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
-    return m.virAddr;
+  // use(first byte of a core's part, core)
+  template <class F>
+  void read(const std::string &name, F use) {
+    check(hbUCPMemFlush(&mem.at(name), HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
+    for (int c = 0; c < cores; c++) use(static_cast<const void *>(part(name, c * stride.at(name)).virAddr), c);
   }
 };
 
@@ -172,9 +231,10 @@ extern "C" {
 
 const char *bt_error() { return g_error.c_str(); }
 
-Trainer *bt_open(const char *step_hbm, const char *predict_hbm) {
+Trainer *bt_open(const char *grad_hbm, const char *update_hbm, const char *predict_hbm, const char *hold_hbm,
+                 const int64_t *offsets, int params, int cores) {
   Trainer *t = nullptr;
-  guard([&] { t = new Trainer(step_hbm, predict_hbm); });
+  guard([&] { t = new Trainer(grad_hbm, update_hbm, predict_hbm, hold_hbm, {offsets, offsets + params}, cores); });
   return t;
 }
 
@@ -183,19 +243,21 @@ void bt_close(Trainer *t) { delete t; }
 // one training step on x (batch, features...) and class indices y (batch); *loss is the batch sum
 int bt_step(Trainer *t, const float *x, const int64_t *y, float lr, float *loss) {
   return guard([&] {
-    const auto &s = t->step.prop.at("y").validShape;
-    const int64_t batch = s.dimensionSize[1], classes = s.dimensionSize[2];
-    for (int64_t i = 0; i < batch; i++)
+    const auto &s = t->grad.prop.at("y").validShape;
+    const int64_t share = s.dimensionSize[1], classes = s.dimensionSize[2];
+    for (int64_t i = 0; i < share * t->cores; i++)
       if (y[i] < 0 || y[i] >= classes) throw std::runtime_error("label " + std::to_string(y[i]) + " is out of range");
     t->write_x(x);
-    t->write("y", [&](__fp16 *d) {
-      std::memset(d, 0, t->bytes.at("y"));
-      for (int64_t i = 0; i < batch; i++) d[i * classes + y[i]] = 1;
+    t->write("y", [&](__fp16 *d, int c) {
+      std::memset(d, 0, share * classes * 2);
+      for (int64_t i = 0; i < share; i++) d[i * classes + y[c * share + i]] = 1;
     });
-    t->write("lr", [&](__fp16 *d) { *d = lr; });
-    t->run(t->step);
+    t->write("lr", [&](__fp16 *d, int) { *d = lr; });
+    t->run(t->grad);
+    t->run(t->update);
     t->cur ^= 1;
-    *loss = *static_cast<const float *>(t->read("loss"));
+    *loss = 0;
+    t->read("loss", [&](const void *l, int) { *loss += *static_cast<const float *>(l); });
   });
 }
 
@@ -203,20 +265,23 @@ int bt_predict(Trainer *t, const float *x, float *out) {
   return guard([&] {
     t->write_x(x);
     t->run(t->predict);
-    auto *o = static_cast<const __fp16 *>(t->read("out"));
-    for (int64_t i = 0, n = t->bytes.at("out") / 2; i < n; i++) out[i] = o[i];
+    const int64_t n = t->predict.size("out") / 2;
+    t->read("out", [&](const void *o, int c) {
+      for (int64_t i = 0; i < n; i++) out[c * n + i] = static_cast<const __fp16 *>(o)[i];
+    });
   });
 }
 
-// copy one state tensor (f16) from or to BPU memory
-int bt_state(Trainer *t, const char *name, void *data, int64_t size, int write) {
+// copy parameter i of one kind of state (f16) from or to BPU memory
+int bt_state(Trainer *t, char kind, int i, void *data, int64_t size, int write) {
   return guard([&] {
-    if (Trainer::is_data(name) || !t->bytes.count(name) || t->bytes[name] != size)
-      throw std::runtime_error(std::string("no state tensor ") + name + " of " + std::to_string(size) + " bytes");
-    auto &m = t->mem.at(name)[t->cur];
-    if (!write) check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
+    auto m = t->state(kind, i);
+    if (size > static_cast<int64_t>(m.memSize))
+      throw std::runtime_error("state of " + std::to_string(size) + " bytes is too large");
+    auto &all = t->mem.at({kind, char('0' + t->cur)});
+    if (!write) check(hbUCPMemFlush(&all, HB_SYS_MEM_CACHE_INVALIDATE), "hbUCPMemFlush");
     std::memcpy(write ? m.virAddr : data, write ? data : m.virAddr, size);
-    if (write) check(hbUCPMemFlush(&m, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
+    if (write) check(hbUCPMemFlush(&all, HB_SYS_MEM_CACHE_CLEAN), "hbUCPMemFlush");
   });
 }
 }

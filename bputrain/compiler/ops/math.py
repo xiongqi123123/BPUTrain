@@ -3,26 +3,29 @@
 from hbdk4.compiler import ir
 from hbdk4.compiler.ops import hbir
 
-from .base import const, lift, op
+from .base import const, lift, nchw, op
 
 
-def _scalar(v):  # x * 0.5 arrives with a plain number
-    return const(v) if isinstance(v, (int, float)) else v
+def _second(n, b):
+    ranks = {len(i.meta["val"].shape) for i in n.all_input_nodes if i.meta["val"].numel() > 1}
+    if 4 in ranks and len(ranks) > 1:  # their dimensions do not line up in N,H,W,C
+        raise NotImplementedError(f"{n.target} of a 4-D tensor and one with fewer dimensions: give both 4 dimensions")
+    return const(b) if isinstance(b, (int, float)) else b  # x * 0.5 arrives with a plain number
 
 
-@op("aten.add.Tensor")
-def add(a, b):
-    return hbir.add(a, _scalar(b))
+@op("aten.add.Tensor", node=True)
+def add(n, a, b):
+    return hbir.add(a, _second(n, b))
 
 
-@op("aten.sub.Tensor")
-def sub(a, b):
-    return hbir.sub(a, _scalar(b))
+@op("aten.sub.Tensor", node=True)
+def sub(n, a, b):
+    return hbir.sub(a, _second(n, b))
 
 
-@op("aten.mul.Tensor")
-def mul(a, b):
-    return hbir.mul(a, _scalar(b))
+@op("aten.mul.Tensor", node=True)
+def mul(n, a, b):
+    return hbir.mul(a, _second(n, b))
 
 
 @op("aten.neg.default")
@@ -39,5 +42,5 @@ def sum_all(x):  # over the batch in f32: f16 has steps of 1 above 1024
 @op("aten.sum.dim_IntList", node=True)
 def sum_dims(n, x, dims, keep=False):
     rank = len(n.args[0].meta["val"].shape)
-    s = hbir.reduce_sum(x, [d % rank + 3 - rank for d in dims])
-    return s if keep else hbir.reshape(s, lift(n.meta["val"].shape))
+    s = hbir.reduce_sum(x, [(0, 3, 1, 2)[d] if rank == 4 else d % rank + 3 - rank for d in dims])
+    return s if keep else hbir.reshape(nchw(s), lift(n.meta["val"].shape))

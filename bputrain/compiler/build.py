@@ -5,6 +5,7 @@ import tempfile
 
 from hbdk4.compiler import compile, convert, leap, link, load, save, statistics
 from hbdk4.compiler.extra_apis import llm_convert
+from hbdk4.compiler.utils import default
 
 
 def build(graph, inputs, outputs, path, target, jobs):
@@ -25,6 +26,9 @@ def build(graph, inputs, outputs, path, target, jobs):
         m = convert(m, march=target.march, enable_vpu=True, enable_spu=False)
         if cpu := sorted({str(k) for s in statistics(m) for k in s if "hbtl" in str(k)}):
             raise RuntimeError(f"{path}: these ops would run on the CPU: {cpu}")
+        # hbdk4 prints its messages through Python, but compile() keeps the GIL: one from a worker thread hangs forever.
+        # Without this handler they go straight to stderr.
+        default.handler.detach()
         hbo = compile(m, march=target.march, path=os.path.join(d, "m.hbo"), opt=2, jobs=jobs, progress_bar=False,
                       input_no_padding=True, output_no_padding=True, enable_hpc=True, core_num=1,
                       max_l2m_size=target.l2m * 2**20)

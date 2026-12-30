@@ -25,9 +25,8 @@ if __name__ == "__main__":
     trainer = bt.Trainer(sys.argv[1])
     for epoch in range(5):
         start, order = time.perf_counter(), np.random.permutation(len(x))
-        for i in range(0, len(x) - 511, 512):
-            batch = order[i:i + 512]
-            loss = trainer.step(x[batch], y[batch], lr=0.1)
+        for xb, yb in bt.prefetch((x[b], y[b]) for b in order[:len(x) // 512 * 512].reshape(-1, 512)):
+            loss = trainer.step(xb, yb, lr=0.1)
         seconds = time.perf_counter() - start
         accuracy = (trainer.predict(x_test).argmax(-1) == y_test).mean()
         print(f"epoch {epoch + 1}: {seconds:.2f} s, last loss {loss:.4f}, test accuracy {100 * accuracy:.2f}%")

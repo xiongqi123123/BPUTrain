@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.1.1-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.0-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -50,7 +50,7 @@ The idea comes from Apple's [MLX](https://github.com/ml-explore/mlx) and from [m
 | Example | Model | Status |
 | --- | --- | --- |
 | [MNIST handwritten digits](examples/mnist/README.en.md) | 3-layer fully connected network | ✅ |
-| Image classification | small CNN | next release |
+| [CIFAR-10 image classification](examples/cnn/README.en.md) | small CNN with 3 convolutions | ✅ |
 
 ## Quick start
 
@@ -63,7 +63,7 @@ cd BPUTrain && pip install -e .
 
 The x86 host needs Linux, PyTorch and the D-Robotics toolchain `hbdk4-compiler`. The board needs `g++`, but not PyTorch.
 
-**2. Compile**, on the x86 host, about 3 minutes:
+**2. Compile**, on the x86 host, about 2 minutes:
 
 ```bash
 python3 examples/mnist/compile.py mnist_train
@@ -92,7 +92,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`: an ordinary `nn.Module`; training starts from its current weights. Load pretrained weights before compiling to fine-tune.
 - `loss`, `optimizer`: see [Support](#support).
-- `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time.**
+- `example`: one batch of inputs and class labels, used only for its shapes. **The batch size is fixed at compile time**; make it a multiple of the number of BPU cores to use them all.
 - `out`: output directory of the training package.
 - `jobs`: number of compiler threads.
 
@@ -102,27 +102,35 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | --- | --- |
 | `step(x, y, lr)` | Runs one training step and returns the loss before the update. `y` holds integer class labels; `lr` may change at every step |
 | `predict(x)` | Returns logits for any number of samples |
-| `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. Momentum restarts from 0 after loading |
+| `save(path)` / `load(path)` | Saves or loads weights, named and shaped like `model.state_dict()`. The optimizer starts afresh after loading, e.g. momentum is 0 |
 | `state_dict()` | Returns the weights as numpy arrays |
 | `close()` | Frees the BPU memory; this also happens when the object is garbage collected |
+
+**`bt.prefetch(batches)`** yields what is in `batches` while the next item is prepared in the background, so the BPU does not wait for the CPU.
+
+```python
+for x, y in bt.prefetch(batches):
+    loss = t.step(x, y, lr=0.1)
+```
 
 ## Support
 
 | | Supported | Planned |
 | --- | --- | --- |
 | Hardware | RDK S600 | other RDKs |
-| Layers | `Linear`, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | convolution, Transformers |
+| Layers | `Linear`, `Conv2d` (any kernel size, stride, padding, dilation and groups), `MaxPool2d`, `ReLU`, `Flatten`, add, subtract and multiply (e.g. residual connections) | normalization, Transformers |
 | Loss | `CrossEntropyLoss`, 2–100 classes | |
-| Optimizer | SGD, with or without momentum | Adam |
-| Parallelism | single core | multiple cores |
+| Optimizer | SGD (with or without momentum), Adam | AdamW |
+| Parallelism | all cores of one BPU | |
 
 An unsupported operator is reported by name before compilation starts.
 
 ## How it works
 
-1. PyTorch traces the forward and backward pass of the model. BPUTrain translates every operator into BPU operators, appends the weight update, and compiles all of it into one graph that performs a training step.
-2. Both operands of a matrix multiplication are quantized inside the graph, so the weights can change at every step without recompiling.
-3. Weights are stored in f16. What a step rounds away is kept and added back in the next one, so small learning rates work too.
+1. PyTorch traces the forward and backward pass of the model. BPUTrain translates every operator into BPU operators and compiles them into a graph that computes the gradients. The weight update is a second graph, which does not depend on the model.
+2. In every step, each BPU core first computes the gradients of its share of the batch, then updates its share of the weights.
+3. Both operands of a matrix multiplication or convolution are quantized inside the graph, so the weights can change at every step without recompiling.
+4. Weights are stored in f16. What a step rounds away is kept and added back in the next one, so small learning rates work too.
 
 ## Contributing
 

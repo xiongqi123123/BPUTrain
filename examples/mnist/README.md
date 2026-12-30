@@ -5,7 +5,7 @@
 784-1024-1024-10 全连接网络，batch 512，SGD 带动量，学习率 0.1，从随机权重开始训练 5 轮，测试准确率约 97.7%。
 
 ```bash
-python3 compile.py mnist_train       # x86 主机：编译，约 3 分钟
+python3 compile.py mnist_train       # x86 主机：编译，约 2 分钟
 python3 train.py mnist_train data    # 板子：训练，权重存为 mnist.npz
 ```
 
@@ -17,8 +17,8 @@ python3 train.py mnist_train data    # 板子：训练，权重存为 mnist.npz
 
 | | 训到 97% | 5 轮（585 步） | 5 轮后准确率 | 占用 CPU |
 | --- | --- | --- | --- | --- |
-| CPU：RDK S600，18 核 | 7.98 秒 | 11.72 秒 | 97.74% | 15.9 核 |
-| **BPU：RDK S600，单核** | **0.78 秒** | **1.21 秒** | 97.76% | 0.5 核 |
+| CPU：RDK S600，18 核 | 7.96 秒 | 11.71 秒 | 97.74% | 15.9 核 |
+| **BPU：RDK S600，4 核** | **0.75 秒** | **1.17 秒** | 97.74% | 1.3 核 |
 | GPU：一张 NVIDIA A800 80GB | 0.31 秒 | 0.45 秒 | 97.75% | 1.0 核 |
 
 CPU 和 GPU 用 PyTorch f32。时间包含取 batch，不含每轮后的测试；GPU 的数据事先放进了显存。

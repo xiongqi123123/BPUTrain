@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
-  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.1.1-c8794e" alt="Version"></a>
+  <a href="https://github.com/xiongqi123123/BPUTrain/releases"><img src="https://img.shields.io/badge/version-0.2.0-c8794e" alt="Version"></a>
   <img src="https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/C++-17-00599C?logo=cplusplus&logoColor=white" alt="C++">
@@ -50,7 +50,7 @@ loss = t.step(x, y, lr=0.1)
 | 案例 | 模型 | 状态 |
 | --- | --- | --- |
 | [MNIST 手写数字](examples/mnist) | 3 层全连接网络 | ✅ |
-| 图像分类 | 小型 CNN | 下一版 |
+| [CIFAR-10 图像分类](examples/cnn) | 3 层卷积的小型 CNN | ✅ |
 
 ## 快速开始
 
@@ -63,7 +63,7 @@ cd BPUTrain && pip install -e .
 
 x86 主机需要 Linux、PyTorch 和地瓜工具链 `hbdk4-compiler`；板子上需要 `g++`，不需要 PyTorch。
 
-**2. 编译**，在 x86 主机上，约 3 分钟：
+**2. 编译**，在 x86 主机上，约 2 分钟：
 
 ```bash
 python3 examples/mnist/compile.py mnist_train
@@ -92,7 +92,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
 - `loss`、`optimizer`：见[支持范围](#支持范围)。
-- `example`：一个 batch 的输入和类别标签，只用来确定形状。**batch 大小在编译时固定。**
+- `example`：一个 batch 的输入和类别标签，只用来确定形状。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。
 - `out`：训练包的输出目录。
 - `jobs`：编译线程数。
 
@@ -102,27 +102,35 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 | --- | --- |
 | `step(x, y, lr)` | 训练一步，返回更新前的 loss。`y` 是整数类别标签，`lr` 每步都可以改 |
 | `predict(x)` | 返回 logits，样本数不限 |
-| `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后动量从 0 开始 |
+| `save(path)` / `load(path)` | 保存、加载权重，名字和形状与 `model.state_dict()` 一致。加载后优化器从头开始，如动量归零 |
 | `state_dict()` | 以 numpy 数组返回权重 |
 | `close()` | 释放 BPU 内存，对象被回收时也会自动释放 |
+
+**`bt.prefetch(batches)`**：逐个返回 `batches` 里的数据，同时在后台准备下一个，BPU 不用等 CPU。
+
+```python
+for x, y in bt.prefetch(batches):
+    loss = t.step(x, y, lr=0.1)
+```
 
 ## 支持范围
 
 | | 已支持 | 计划中 |
 | --- | --- | --- |
 | 硬件 | RDK S600 | 其他 RDK |
-| 层 | `Linear`、`ReLU`、`Flatten`、加减乘（如残差连接） | 卷积、Transformer |
+| 层 | `Linear`、`Conv2d`（任意核大小、步长、填充、空洞、分组）、`MaxPool2d`、`ReLU`、`Flatten`、加减乘（如残差连接） | 归一化、Transformer |
 | 损失 | `CrossEntropyLoss`，2–100 类 | |
-| 优化器 | SGD，可带动量 | Adam |
-| 并行 | 单核 | 多核 |
+| 优化器 | SGD（可带动量）、Adam | AdamW |
+| 并行 | 一块 BPU 的所有核 | |
 
 用到不支持的算子时，编译前就会报错并指出是哪个。
 
 ## 工作原理
 
-1. PyTorch 展开模型的前向和反向，BPUTrain 把每个算子翻译成 BPU 算子，再接上权重更新，编译成一张“训练一步”的计算图。
-2. 矩阵乘的两个输入都在图里动态量化，所以权重可以每步变化，不用重新编译。
-3. 权重存成 f16，每步舍掉的部分另外记下，下一步补回，小学习率也能正常训练。
+1. PyTorch 展开模型的前向和反向，BPUTrain 把每个算子翻译成 BPU 算子，编译成“算梯度”的计算图；权重更新是另一张图，和模型结构无关。
+2. 每一步，BPU 的各个核先各算一份 batch 的梯度，再各更新一段权重。
+3. 矩阵乘和卷积的两个输入都在图里动态量化，所以权重可以每步变化，不用重新编译。
+4. 权重存成 f16，每步舍掉的部分另外记下，下一步补回，小学习率也能正常训练。
 
 ## 参与开发
 

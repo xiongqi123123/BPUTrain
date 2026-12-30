@@ -5,7 +5,7 @@
 A 784-1024-1024-10 fully connected network, batch 512, SGD with momentum, learning rate 0.1. Five epochs from random weights reach about 97.7% test accuracy.
 
 ```bash
-python3 compile.py mnist_train       # x86 host: compile, about 3 minutes
+python3 compile.py mnist_train       # x86 host: compile, about 2 minutes
 python3 train.py mnist_train data    # board: train, weights are saved as mnist.npz
 ```
 
@@ -17,8 +17,8 @@ Averages over 5 sets of random initial weights:
 
 | | Time to 97% | 5 epochs (585 steps) | Accuracy after 5 epochs | CPU used |
 | --- | --- | --- | --- | --- |
-| CPU: RDK S600, 18 cores | 7.98 s | 11.72 s | 97.74% | 15.9 cores |
-| **BPU: RDK S600, one BPU core** | **0.78 s** | **1.21 s** | 97.76% | 0.5 cores |
+| CPU: RDK S600, 18 cores | 7.96 s | 11.71 s | 97.74% | 15.9 cores |
+| **BPU: RDK S600, 4 BPU cores** | **0.75 s** | **1.17 s** | 97.74% | 1.3 cores |
 | GPU: one NVIDIA A800 80GB | 0.31 s | 0.45 s | 97.75% | 1.0 core |
 
 The CPU and GPU run PyTorch in f32. Times include batch preparation but not the test after each epoch; the GPU has its data in GPU memory beforehand.

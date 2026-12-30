@@ -19,23 +19,25 @@ def _library(target):
     lib = ctypes.CDLL(so)
     f32 = np.ctypeslib.ndpointer(np.float32, flags="C")
     lib.bt_error.restype = ctypes.c_char_p
-    lib.bt_open.restype, lib.bt_open.argtypes = ctypes.c_void_p, [ctypes.c_char_p] * 2
+    lib.bt_open.restype = ctypes.c_void_p
+    lib.bt_open.argtypes = [ctypes.c_char_p] * 4 + [ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int]
     lib.bt_close.restype, lib.bt_close.argtypes = None, [ctypes.c_void_p]
     lib.bt_step.argtypes = [ctypes.c_void_p, f32, np.ctypeslib.ndpointer(np.int64, flags="C"), ctypes.c_float,
                             ctypes.POINTER(ctypes.c_float)]
     lib.bt_predict.argtypes = [ctypes.c_void_p, f32, f32]
-    lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
+    lib.bt_state.argtypes = [ctypes.c_void_p, ctypes.c_char, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int]
     return lib
 
 
 class Session:
-    """step.hbm and predict.hbm loaded on the BPU, with the state (p0, r0, ...: see targets.py) in BPU memory."""
+    """The HBMs of a package loaded on the BPU, with the state (p0, r0, ...: see targets.py) in BPU memory."""
 
     _h = None
 
-    def __init__(self, step_hbm, predict_hbm, target):
+    def __init__(self, path, target, offsets, cores):
         self._lib = _library(target)
-        self._h = self._lib.bt_open(step_hbm.encode(), predict_hbm.encode())
+        files = [os.path.join(path, f + ".hbm").encode() for f in ("grad", "update", "predict", "hold")]
+        self._h = self._lib.bt_open(*files, (ctypes.c_int64 * len(offsets))(*offsets), len(offsets), cores)
         if not self._h:
             raise RuntimeError(self._lib.bt_error().decode())
 
@@ -53,12 +55,12 @@ class Session:
 
     def read(self, name, shape):
         a = np.empty(shape, F16)
-        self._check(self._lib.bt_state(self._h, name.encode(), a.ctypes.data, a.nbytes, 0))
+        self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 0))
         return a
 
     def write(self, name, value):
         a = np.ascontiguousarray(value, F16)
-        self._check(self._lib.bt_state(self._h, name.encode(), a.ctypes.data, a.nbytes, 1))
+        self._check(self._lib.bt_state(self._h, name[0].encode(), int(name[1:]), a.ctypes.data, a.nbytes, 1))
 
     def close(self):
         if self._h:

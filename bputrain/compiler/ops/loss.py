@@ -16,8 +16,8 @@ def log(s):
 
 def _last(n, dim):
     rank = len(n.meta["val"].shape)
-    if dim % rank != rank - 1:
-        raise NotImplementedError(f"{n.target} over dimension {dim}: only the last one is supported")
+    if dim % rank != rank - 1 or rank == 4:
+        raise NotImplementedError(f"{n.target} over dimension {dim}: only the last one is supported, of at most 3")
 
 
 @op("aten._log_softmax.default", node=True)
