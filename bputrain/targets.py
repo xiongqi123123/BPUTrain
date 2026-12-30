@@ -10,7 +10,9 @@ its share of the batch, then update on its share of the parameters:
   meta.json     format, target, cores, params and stats (name and shape), counters (steps so far), offsets, slots,
                 betas (Adam), x (shape; ids instead if x holds integers below words, for nn.Embedding), y and outs (shapes),
                 single (is y, are outs one array instead of a list), classes (for class indices as y, otherwise null),
-                scale (times loss: what step returns), noise (length and probability of a 1 of each part, for Dropout)
+                scale (times loss: what step returns), noise (length and probability of a 1 of each part, for Dropout),
+                cross_entropy (for nn.CrossEntropyLoss with ignore_index, or weight and a mean: the last y is not given to
+                step but made from the labels, see Trainer._labels)
 x (int32 for ids), y*, lr and out* are f16 as well, loss is f32. lr may hold several numbers.
 noise is int16, 16 random bits in each number: one part after the other, see runtime/noise.h.
 State, all f16: p weights, r what rounding has dropped from them so far, one letter per slot of the optimizer, e.g. v for
@@ -26,8 +28,9 @@ a 4-D parameter (O,C,h,w) are kept as (O,h,w,C), which is what the BPU works on;
 from dataclasses import dataclass
 
 # What Trainer reads. A package that an older Trainer could not run gets a new number, all others keep theirs.
-# 8: lr holds two numbers, for AdamW. 9: grad.hbm takes noise, for Dropout, and lr may hold two numbers
-FORMATS = 7, 8, 9
+# 8: lr holds two numbers, for AdamW. 9: grad.hbm takes noise, for Dropout, and lr may hold two numbers. 10: meta.json may
+# have cross_entropy, all else as 9
+FORMATS = 7, 8, 9, 10
 
 
 @dataclass(frozen=True)

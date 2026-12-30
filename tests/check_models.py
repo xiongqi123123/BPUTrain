@@ -41,7 +41,7 @@ def go_on(d, state, out):
     """Steps 5 to 9 after what is in the file state."""
     t, ref = bt.Trainer(d, seed=5), np.load(os.path.join(d, "ref.npz"))
     t.load(state)
-    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"]))]
+    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"])) if f"y{i}" in ref]  # not the one Trainer makes
     for i in range(5, 10):
         i %= len(ref["x"])
         t.step(ref["x"][i], ys[0][i] if t.meta["single"]["y"] else [v[i] for v in ys], lr=float(ref["lr"]))
@@ -51,7 +51,7 @@ def go_on(d, state, out):
 def check(d):
     t, ref = bt.Trainer(d), np.load(os.path.join(d, "ref.npz"))
     x, lr = ref["x"], float(ref["lr"])
-    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"]))]
+    ys = [ref[f"y{i}"] for i in range(len(t.meta["y"])) if f"y{i}" in ref]  # not the one Trainer makes
     y = lambda i, cut=None: ys[0][i][:cut] if t.meta["single"]["y"] else [v[i][:cut] for v in ys]
     predict = lambda t, x: [t.predict(x)] if t.meta["single"]["outs"] else t.predict(x)
     names = [p[0] for p in t.meta["params"]]
@@ -112,6 +112,8 @@ def check(d):
     bad = np.full(ys[0][0].shape, t.meta["classes"] or 5000)
     strict = raises(t.step, x[0], bad if t.meta["single"]["y"] else [bad, *y(0)[1:]], lr=lr)
     strict = strict and raises(t.step, x[0][:-1], y(0, -1), lr=lr)
+    if not t.meta["single"]["y"]:
+        strict = strict and raises(t.step, x[0], y(0)[:-1], lr=lr)
     if "ids" in t.meta:
         strict = strict and all(raises(t.step, z, y(0), lr=lr) for z in (x[0] * 0 + t.meta["words"], x[0] - 9, x[0] * 1.0))
     with tempfile.TemporaryDirectory() as tmp:  # 5 steps, and 5 more in a new process, must be the same as 10

@@ -261,6 +261,10 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "adam": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", {})),
     "adaml2": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("Adam", dict(weight_decay=0.01))),
     "adamw": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("AdamW", dict(weight_decay=10.0))),
+    "weights": (lambda: mlp(784, 256, 10), (784,), 128, 10, 0.9,  # a mean over what counts
+                nn.CrossEntropyLoss(torch.linspace(0.5, 2, 10), ignore_index=-1, label_smoothing=0.1)),
+    "smoothing": (lambda: mlp(784, 256, 10), (784,), 32, 10, 0.9,  # a sum, with weights as small as those of a mean
+                  nn.CrossEntropyLoss(torch.linspace(2, 0.5, 10) / 32, label_smoothing=0.2, reduction="sum")),
     "nesterov": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("SGD", dict(momentum=0.9, nesterov=True, weight_decay=5e-3))),
     "rmsprop": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", {})),
     "rmsmom": (lambda: mlp(784, 256, 10), (784,), 128, 10, ("RMSprop", dict(alpha=0.9, momentum=0.9, weight_decay=0.01))),
@@ -322,7 +326,7 @@ def step(model, loss, x, y, cores, count):
 
 
 def check(name, out, jobs):
-    make, shape, batch, classes, opt = MODELS[name]
+    make, shape, batch, classes, opt, *ce = MODELS[name]
     kind, args = ("SGD", dict(momentum=opt)) if isinstance(opt, float) else (opt[0], dict(opt[1]))
     lr = args.pop("lr", LR[kind])
     torch.manual_seed(0)
@@ -336,6 +340,16 @@ def check(name, out, jobs):
     loss, more, total = nn.CrossEntropyLoss(), {}, lambda out, y: nn.functional.cross_entropy(out, y, reduction="sum") / batch
     if classes is None:
         y, loss, more, total = model.labels(x), model.loss, dict(loss_scale=64), model.loss
+    totals = [total] * 8
+    if ce:  # PyTorch's loss of each batch, as a sum over the shares of the cores
+        (loss,), w = ce, ce[0].weight if ce[0].weight is not None else torch.ones(classes)
+        if loss.ignore_index != -100:
+            y[:, ::5] = loss.ignore_index
+        part = lambda out, y: nn.functional.cross_entropy(out, y, loss.weight, ignore_index=loss.ignore_index,
+                                                          label_smoothing=loss.label_smoothing, reduction="sum")
+        counted = (w[y.clamp(0, classes - 1)] * (y != loss.ignore_index)).sum(1) if loss.reduction == "mean" else [1] * 8
+        more = {} if loss.reduction == "mean" else dict(loss_scale=batch)  # for gradients as large as those of a sum
+        totals = [lambda out, y, n=n: part(out, y) / n for n in counted]
     pick = lambda i: [v[i] for v in y] if isinstance(y, list) else y[i]
     bt.compile(model, loss=loss, optimizer=getattr(bt, kind)(**args), example=(x[0], pick(0)), out=d, jobs=jobs, **more)
 
@@ -349,7 +363,7 @@ def check(name, out, jobs):
     losses, opt = [], getattr(torch.optim, kind)(model.parameters(), lr, **args)
     for i in range(STEPS):
         opt.zero_grad()
-        losses.append(step(model, total, x[i % 8], pick(i % 8), cores, i + 1))
+        losses.append(step(model, totals[i % 8], x[i % 8], pick(i % 8), cores, i + 1))
         if i == 0:
             ref |= {f"g{j}": p.grad.numpy().copy() for j, p in enumerate(model.parameters())}
             ref |= {k: b.numpy().copy() for k, b in model.named_buffers()}
@@ -446,7 +460,8 @@ def reject():
         ("parameters of its own", mlp(16, 16, 4), own, x, numbers),
         ("dimension of each being the batch", nn.Sequential(mlp(16, 16, 4), nn.Flatten(0)), nn.MSELoss(reduction="sum"), x,
          numbers),
-        ("a plain nn.CrossEntropyLoss", mlp(16, 16, 4), nn.CrossEntropyLoss(label_smoothing=0.1), x),
+        ("reduction='none'", mlp(16, 16, 4), nn.CrossEntropyLoss(reduction="none"), x),
+        ("16384 times", mlp(16, 16, 4), nn.CrossEntropyLoss(torch.tensor([1, 1e-5, 0, 1])), x),
     ):
         try:
             bt.compile(model, loss=loss, optimizer=bt.SGD(), example=(x, *(other or [y])), out="/tmp/reject")

@@ -37,9 +37,16 @@ def record(f, *args):
     return gm
 
 
-def cross_entropy(classes):
-    """nn.CrossEntropyLoss for labels that arrive as f16 numbers. A mean would push the gradients into the subnormal range."""
-    return lambda out, y: F.cross_entropy(out, (y[..., None] == torch.arange(classes)).float(), reduction="sum")
+def cross_entropy(classes, weight=None, smoothing=0.0, each=False):
+    """nn.CrossEntropyLoss for labels that arrive as f16 numbers. A mean would push the gradients into the subnormal range.
+    each: y is a pair, the labels and what the loss of each sample is multiplied with, see Trainer._labels."""
+    def loss(out, y):
+        y, times = y if each else (y, None)
+        target = (y[..., None] == torch.arange(classes)).float()
+        if times is None:
+            return F.cross_entropy(out, target, weight, reduction="sum", label_smoothing=smoothing)
+        return (F.cross_entropy(out, target, weight, reduction="none", label_smoothing=smoothing) * times).sum()
+    return loss
 
 
 def norms(model):

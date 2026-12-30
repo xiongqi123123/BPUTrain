@@ -39,9 +39,10 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
     share each batch equally, so its size should be a multiple of their number, 4 on the RDK S600. Each core
     normalizes its own share, so batch normalization works as in PyTorch with one process per GPU.
 
-    loss is nn.CrossEntropyLoss() or any loss(output, y): output is what the model returns in training, y one tensor or a
-    list of tensors, as in example, and the first dimension of all is the batch. Labels arrive as f16 numbers, which hold
-    integers up to 2048. Every core computes the loss of its own share, so it must be a sum over the samples, not a mean.
+    loss is nn.CrossEntropyLoss, also with weight, ignore_index and label_smoothing, or any loss(output, y): output is what
+    the model returns in training, y one tensor or a list of tensors, as in example, and the first dimension of all is the
+    batch. Labels arrive as f16 numbers, which hold integers up to 2048. Every core computes the loss of its own share, so
+    it must be a sum over the samples, not a mean.
     Divide by what depends on the whole batch, such as the number of objects, when you prepare y.
     The BPU computes loss_scale * loss, for gradients that f16 cannot hold otherwise (below 6e-5); the training is the same.
     """
@@ -65,25 +66,37 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
         if not all(isinstance(v, torch.Tensor) and v.shape[:1] == x.shape[:1] for v in tensors):
             raise ValueError(f"{name} must be a tensor or a list of tensors, the first dimension of each being the batch")
 
-    classes, scale = None, 1 / loss_scale
+    classes, scale, each = None, 1 / loss_scale, None
     if type(loss) is nn.CrossEntropyLoss:
-        if loss.weight is not None or loss.label_smoothing or loss.ignore_index >= 0 or loss.reduction == "none":
-            raise NotImplementedError(f"loss {loss}: only a plain nn.CrossEntropyLoss() is supported")
+        if loss.reduction == "none":
+            raise NotImplementedError(f"loss {loss}: reduction='none' is not supported, the loss must be one number")
         if not isinstance(output, torch.Tensor) or not single["y"] or y.shape != x.shape[:1] or y.is_floating_point():
             raise ValueError(f"{loss} needs a model with one output, and one class index per sample as example y")
         classes = output.shape[-1]
         if not 2 <= classes <= 100:
             raise NotImplementedError(f"{classes} classes: 2 to 100 are supported")  # range of log in compiler/ops/loss.py
-        if loss.reduction == "mean":
+        mean, weight = loss.reduction == "mean", loss.weight
+        if weight is not None:  # the largest as 1, for f16: a mean stays the same, and a sum gets it back from scale
+            weight = weight.detach().float().cpu()
+            used = weight[weight != 0].abs()
+            if not len(used) or used.min() < used.max() * 2**-14:
+                raise NotImplementedError(f"loss {loss}: weights that are not 0 can differ up to 16384 times, for f16")
+            weight, scale = weight / used.max(), scale * (1 if mean else used.max().item())
+        # With these, how much a sample counts depends on the others: Trainer tells grad.hbm in one more y. Labels of the
+        # default ignore_index -100 stay out of range, which step rejects.
+        if loss.ignore_index != -100 or mean and weight is not None:
+            each = dict(weight=None if weight is None else weight.tolist(), ignore=loss.ignore_index, mean=mean)
+            ys.append(torch.ones(len(x)))
+        if mean:
             scale /= len(x)
-        loss = compiler.cross_entropy(classes)
+        loss = compiler.cross_entropy(classes, weight, loss.label_smoothing, bool(each))
     elif isinstance(loss, nn.Module) and any(True for _ in loss.parameters()):
         raise NotImplementedError(f"loss {loss}: a loss with parameters of its own is not supported")
     if loss_scale != 1 and (loss_scale < 1 or scale < 2**-14):
         raise ValueError(f"loss_scale {loss_scale}: f16 needs 1 to 16384, divided by the batch size for a mean")
 
     def total(output, ys):
-        value = loss(output, ys[0] if single["y"] else ys)
+        value = loss(output, ys[0] if single["y"] and not each else ys)
         if not isinstance(value, torch.Tensor) or value.ndim:
             raise ValueError("the loss must return one number, a tensor without dimensions")
         return value if loss_scale == 1 else value * loss_scale
@@ -93,7 +106,7 @@ def compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1):
         _check_sum(total, output, ys, len(x) // 2)
         _check_sum(total, output, [torch.rand_like(v) for v in ys], len(x) // 2)  # zeros may hide a division by their sum
     compiler.write_package(model, total, scale, optimizer, x, ys, out, jobs, [list(v.shape) for v in outs],
-                           single=single, classes=classes)
+                           single=single, classes=classes, **({"cross_entropy": each} if each else {}))
 
 
 def _check_sum(loss, output, ys, half):
@@ -192,8 +205,9 @@ class Trainer:
 
     def _inputs(self, data):
         """x and what y holds, checked, as the arrays that Session takes."""
-        x, ys = self._input(data[0]), [np.asarray(v) for v in data[1:]]
-        got, want = [list(v.shape) for v in (x, *ys)], [self.meta.get("ids") or self.meta["x"], *self.meta["y"]]
+        x, ys, each = self._input(data[0]), [np.asarray(v) for v in data[1:]], self.meta.get("cross_entropy")
+        want = [self.meta.get("ids") or self.meta["x"], *self.meta["y"][:-1 if each else None]]  # Trainer makes that one
+        got = [list(v.shape) for v in (x, *ys)]
         if got != want:
             raise ValueError(f"expected x {want[0]} and y {want[1:]}, got x {got[0]} and y {got[1:]}")
         for v in ys:
@@ -202,7 +216,21 @@ class Trainer:
                     raise ValueError(f"y must hold integer class labels, got {v.dtype}")
             elif v.dtype.kind in "iu" and (v.min() < -2048 or v.max() > 2048):
                 raise ValueError("y has integers beyond 2048, which f16 cannot hold")
-        return x, [np.ascontiguousarray(v, np.float32) for v in ys]
+        ys = [np.ascontiguousarray(v, np.float32) for v in ys]
+        return x, self._labels(ys[0], **each) if each else ys
+
+    @staticmethod
+    def _labels(y, weight, ignore, mean):
+        """For nn.CrossEntropyLoss with ignore_index, or weight and a mean: the labels, 0 where ignored, and what the loss of
+        each sample is multiplied with: 0 there, else 1, for a mean the batch size over the weights of all others summed."""
+        times = (y != ignore).astype(np.float32)
+        if mean:
+            total = (times * (1 if weight is None else np.take(weight, y.astype(np.int64), mode="clip"))).sum()
+            if not abs(total) * 65504 >= len(y):  # 0, or else times would be beyond f16
+                raise ValueError(f"the labels of the batch that count (not ignore_index {ignore}) have weights {total:g} in "
+                                 "all, too little for a mean")
+            times *= len(y) / total
+        return [np.where(y == ignore, 0, y), times]
 
     def predict(self, x):
         """What the model returns in evaluation, e.g. logits, for any number of samples."""

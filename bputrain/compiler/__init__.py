@@ -156,7 +156,8 @@ def write_package(model, loss, scale, optimizer, x, ys, out, jobs, outs, **extra
     np.savez(os.path.join(out, "init.npz"), **init)
     if noise:
         extra["noise"] = noise
-    meta = dict(format=9 if noise else 8 if optimizer.numbers > 1 else 7, target=TARGET, cores=cores,
+    form = 10 if "cross_entropy" in extra else 9 if noise else 8 if optimizer.numbers > 1 else 7
+    meta = dict(format=form, target=TARGET, cores=cores,
                 params=[[n, list(p.shape)] for n, p in params.items()],
                 stats=[[n, list(s.shape)] for n, s in stats.items()], counters=counters, offsets=offsets + more,
                 slots=list(optimizer.slots), betas=optimizer.betas, **given, y=labels, outs=outs, scale=scale, **extra)

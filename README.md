@@ -92,7 +92,7 @@ model.load_state_dict({k: torch.from_numpy(v) for k, v in np.load("mnist.npz").i
 **`bt.compile(model, loss, optimizer, example, out, jobs=16, loss_scale=1)`**，在 x86 主机上
 
 - `model`：普通的 `nn.Module`，从它当前的权重开始训练。先加载预训练权重再编译，就是微调。
-- `loss`：`nn.CrossEntropyLoss()`，或者[自己写的损失](#自定义损失)。
+- `loss`：`nn.CrossEntropyLoss`，可以带 `weight`、`ignore_index`、`label_smoothing`，或者[自己写的损失](#自定义损失)。默认的 `ignore_index=-100` 不起作用，标签里出现 -100 会报错：要忽略的标签请换成别的编号，例如 -1，并写明 `ignore_index=-1`。
 - `optimizer`：见[支持范围](#支持范围)。
 - `example`：一个 batch 的输入和标签，只用来确定形状。标签是一个张量或一组张量。**batch 大小在编译时固定**，取 BPU 核数的倍数才能用满所有核。`BatchNorm` 在每个核自己那份数据上统计，和 PyTorch 多卡训练的默认做法相同。
 - `out`：训练包的输出目录。
@@ -144,7 +144,7 @@ t.step(x, [target, weight], lr=0.01)
 | 注意力 | `MultiheadAttention`、`TransformerEncoderLayer`、`TransformerDecoderLayer`、`scaled_dot_product_attention`，或用 `softmax` 和矩阵乘自己写 | |
 | 激活函数 | `ReLU`、`LeakyReLU`、`PReLU`、`ReLU6`、`GELU`、`SiLU`、`Mish`、`ELU`、`SELU`、`Tanh`、`Sigmoid`、`Hardswish`、`Hardsigmoid`、`Softplus`、`GLU` 等 | |
 | 逐元素运算 | 四则运算（如残差连接）、`exp`、`log`、`sqrt`、8 次以内的任意次方、`sin`、`cos`（输入在 ±10 以内）、`erf`、`min`/`max`、`where` 等 | |
-| 损失 | `CrossEntropyLoss`（2–100 类）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
+| 损失 | `CrossEntropyLoss`（2–100 类，可以带 `weight`、`ignore_index`、`label_smoothing`，`reduction` 为 `mean` 或 `sum`）；用已支持的运算自己写的损失，可以用 `MSELoss`、`BCEWithLogitsLoss`（`reduction="sum"`）组合 | |
 | 优化器 | SGD（可带动量、Nesterov 动量、权重衰减）、Adam、AdamW 和 RMSprop（可带权重衰减） | |
 | 并行 | 一块 BPU 的所有核 | |
 
