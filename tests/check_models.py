@@ -4,9 +4,9 @@
 Fails if a gradient has cos < 0.96 to autograd (rounding activations to int8 already moves the first layer of a CNN to
 0.968-0.989, depending on the random numbers), if 40 training steps move a weight elsewhere or 12% less or more than in
 PyTorch (int8 alone: cos down to 0.978 in the windows model, again depending on the random numbers), if a reloaded checkpoint
-predicts something else, if prefetch with the trainer changes a number, if bad input is accepted, or if running statistics
-are off by 0.3% (means: of the standard deviation) after the first step, or long after a few batches of huge inputs. With
-batch normalization, int8 alone moves small gradients to 0.95 and weights to 0.94 and 12%.
+predicts something else, if prefetch with the trainer or a second trainer changes a number, if bad input is accepted, or if
+running statistics are off by 0.3% (means: of the standard deviation) after the first step, or long after a few batches of
+huge inputs. With batch normalization, int8 alone moves small gradients to 0.95 and weights to 0.94 and 12%.
 A bias in front of it has no gradient; it must stay within 1% of where it was. Where a gradient is 0, weights may move
 in any way.
 """
@@ -107,6 +107,12 @@ def check(d):
             batches = [(x[i % len(x)], y(i % len(x))) for i in range(6)]
             runs.append([*(t.step(*b, lr=lr) for b in bt.prefetch(batches, trainer)), *t.state_dict().values()])
         ahead = all(np.array_equal(a, b) for a, b in zip(*runs))
+        t.load(f), u.load(f)
+        runs = [], []
+        for b in batches:  # two trainers in one process take turns
+            for trainer, run in zip((t, u), runs):
+                run += [trainer.step(*b, lr=lr), *predict(trainer, z)]
+        turns = all(np.array_equal(a, b) for a, b in zip(*runs))
     if stats:
         for i in range(600):
             if i == 300:
@@ -162,9 +168,9 @@ def check(d):
         twin = all(np.array_equal(a, b) for a, b in zip(*runs))
     low_g, low_move, most = (0.93, 0.9, 0.15) if stats else (0.96, 0.97, 0.12)
     ok = min(g) > low_g and min(move) > low_move and max(abs(s - 1) for s in size) < most and err.max() < 0.05
-    ok = ok and same and ahead and exact and strict and still and frozen is not False and off < 0.003
+    ok = ok and same and ahead and turns and exact and strict and still and frozen is not False and off < 0.003
     ok = ok and (clip is None or clip[0] < 0.005 and clip.max() < 0.02) and twin is not False
-    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, resumed {exact}, "
+    print(f"    {'PASS' if ok else 'FAIL'} (checkpoint {same}, prefetch {ahead}, two at once {turns}, resumed {exact}, "
           f"bad input rejected {strict}{'' if frozen is None else f', lr_scale 0 unchanged {frozen}'}"
           f"{'' if clip is None else f', grad_norm off by {clip[0]:.4f} at first, {clip.max():.4f} at most'}"
           f"{'' if twin is None else f', same as without clipping {twin}'})", flush=True)

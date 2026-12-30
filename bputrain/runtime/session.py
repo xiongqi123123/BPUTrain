@@ -17,6 +17,8 @@ def _library(target):
         subprocess.run(["g++", "-std=c++17", "-O3", "-Wall", "-shared", "-fPIC", src, "-o", so,
                         "-L/usr/hobot/lib", "-Wl,-rpath,/usr/hobot/lib", "-ldnn", "-lhbucp"], check=True)
     os.environ.setdefault("HB_DNN_USER_DEFINED_L2M_SIZES", ":".join([str(target.l2m)] * target.cores))
+    # tasks of this process that are not released, 32 if not set: runtime.cc keeps up to 20 of each Trainer
+    os.environ.setdefault("HB_UCP_MAX_TASK_NUM", "1024")
     lib = ctypes.CDLL(so)
     lib.bt_error.restype = ctypes.c_char_p
     lib.bt_open.restype = ctypes.c_void_p
