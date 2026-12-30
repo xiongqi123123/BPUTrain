@@ -1,5 +1,7 @@
 """2-D convolution. x is (N,H,W,C), w (O,kh,kw,C/groups), d = dL/dy."""
 
+import functools
+
 import numpy as np
 from hbdk4.compiler.ops import hbir
 
@@ -8,6 +10,9 @@ from .base import lift, op, transpose
 from .mac import WIDEST, after, floor, int8, mac, product, quantized, relative, times
 from .window import forward, pair, shifted, weave
 
+# mac takes time per image and weight on top of that per pixel. 16 images of 4 x 4 pixels, 512 channels in and out, 3 x 3:
+# 100 us, as one image of 64 x 4 pixels 72 us, and with all 9 pixels of the window as channels 45 us. 8 x 8 gains nothing
+TINY = 16
 ROW = 4096  # dL/dw: pixels per product. Shorter: more partial sums in memory, and hbdk4 fails on some shapes
 MOST = 16384  # ... of a single image. b30.conv2d takes no more channels in each of several groups
 # dL/dw: the windows, kh * kw times as large as x, could be ready long before d. If they do not fit into L2 until then, next
@@ -21,8 +26,9 @@ def _conv(x, w, first, size, stride, dilation, groups):
     x and w are from quantized, or w without scales."""
     (x, tx), (w, tw) = x, w
     n, (o, kh, kw, c) = x.type.shape[0], w.type.shape
-    # the rows of the kernel become channels, and its columns too if there are too many for mac
-    wide = kw > WIDEST
+    # the rows of the kernel become channels, and its columns too if there are too many for mac or if the images are tiny
+    tiny = size[0] * size[1] <= TINY
+    wide = kw > WIDEST or tiny
     at = [(first[0] + i * dilation[0], first[1] + j * dilation[1]) for i in range(kh) for j in range(kw if wide else 1)]
     width = size[1] if wide else stride[1] * (size[1] - 1) + dilation[1] * (kw - 1) + 1
     x = hbir.concat(shifted(x, at, (size[0], width), (stride[0], stride[1] if wide else 1)), 3)
@@ -30,7 +36,11 @@ def _conv(x, w, first, size, stride, dilation, groups):
         x = transpose(hbir.reshape(x, [n * size[0] * width, len(at), groups, c]), [0, 2, 1, 3])
         x = hbir.reshape(x, [n, size[0], width, len(at) * groups * c])
     w = hbir.reshape(w if wide else transpose(w, [0, 2, 1, 3]), [o, 1, 1 if wide else kw, len(at) * c])
+    if tiny:  # all images as one
+        x = hbir.reshape(x, [1, n * size[0], width, len(at) * groups * c])
     y = mac(x, w, *((1, 1) if wide else (stride[1], dilation[1])), groups)
+    if tiny:
+        y = hbir.reshape(y, [n, *size, o])
     scale = hbir.reshape(tx, [n, 1, 1, 1])
     return hbir.mul(y, scale if tw is None else hbir.mul(scale, hbir.reshape(tw, [1, 1, 1, o])))
 
@@ -69,26 +79,40 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
         wt = hbir.reshape(wt, [groups * c, *kernel, out])
         dx = _conv((q, times(top, most)), (wt, None), first, image, (1, 1), dilation, groups)
 
-    # every pixel of the window against every output channel, a few images per product, then the sum over these parts
+    # every pixel of the window against every output channel, a few images per product, then the sum over these parts;
+    # the parts take turns if the windows of all images are too large
     images = max(i for i in range(1, b + 1) if b % i == 0 and (i == 1 or i * pixels <= ROW))
-    parts, row = b // images, images * pixels
+    parts = b // images
     part, most = relative(tx)
     part = hbir.reshape(part, [parts, images, 1, 1])
     top = floor(hbir.reduce_max(hbir.mul(hbir.reshape(peak, [parts, images, 1, o]), part), [1]))
     dt = int8(d, hbir.reshape(hbir.mul(part, hbir.reciprocal(top)), [b, 1, 1, o]))
-    if b * pixels * k * groups * c + 2 * o * k * c > ROOM:
-        qx = after(qx, dt)
-    q = hbir.concat(shifted(qx, *forward(*window), stride), 3)
-    if groups > 1:
-        q = transpose(hbir.reshape(q, [parts * row, k, groups, c]), [0, 2, 1, 3])
-    cut = min(i for i in range(1, row + 1) if row % i == 0 and row // i <= MOST)
-    many, row = parts * cut, row // cut  # products
-    q = hbir.reshape(transpose(hbir.reshape(q, [many, row, groups * k * c])), [many * groups, k * c, row])
-    dt = hbir.reshape(transpose(hbir.reshape(dt, [many, row, o])), [many * groups, o // groups, row])
     top = times(hbir.reshape(top, [parts, o, 1]), most)
-    if cut > 1:
-        top = hbir.concat([hbir.reshape(top, [parts, 1, o])] * cut, 1)
-    g = product((dt, hbir.reshape(top, [many * groups, o // groups, 1])), (q, None))
-    dw = hbir.reshape(hbir.reduce_sum(hbir.reshape(g, [many, o, k * c]), [0]), w.type.shape)
+    spread = b * pixels * k * groups * c
+    turns = min(t for t in range(1, parts + 1) if parts % t == 0 and (t == parts or spread // t <= 2 * ROOM))
+    cut = min(i for i in range(1, images * pixels + 1) if images * pixels % i == 0 and images * pixels // i <= MOST)
+    parts, row = parts // turns, images * pixels // cut
+    many = parts * cut  # products per turn
+
+    def share(turn):
+        def take(v):
+            n, *rest = v.type.shape
+            n //= turns
+            return hbir.slice(v, begin=[turn * n, *[0] * len(rest)], end=[turn * n + n, *rest], step=[1] * (1 + len(rest)))
+
+        dn, tn, xn = (take(v) if turns > 1 else v for v in (dt, top, qx))
+        if spread + 2 * o * k * c > ROOM:
+            xn = after(xn, dn)
+        q = hbir.concat(shifted(xn, *forward(*window), stride), 3)
+        if groups > 1:
+            q = transpose(hbir.reshape(q, [many * row, k, groups, c]), [0, 2, 1, 3])
+        q = hbir.reshape(transpose(hbir.reshape(q, [many, row, groups * k * c])), [many * groups, k * c, row])
+        dn = hbir.reshape(transpose(hbir.reshape(dn, [many, row, o])), [many * groups, o // groups, row])
+        if cut > 1:
+            tn = hbir.concat([hbir.reshape(tn, [parts, 1, o])] * cut, 1)
+        g = product((dn, hbir.reshape(tn, [many * groups, o // groups, 1])), (q, None))
+        return hbir.reduce_sum(hbir.reshape(g, [many, o, k * c]), [0])
+
+    dw = hbir.reshape(functools.reduce(hbir.add, map(share, range(turns))), w.type.shape)
     db = hbir.reshape(hbir.reduce_sum(hbir.reduce_sum(d, [1, 2]), [0]), lift([o])) if mask[2] else None
     return dx, dw, db
