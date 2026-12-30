@@ -73,6 +73,8 @@ CASES = {
     **{f"batch_norm of {size}": batch_norm(size) for size in (0.01, 80, 500)},
     "batch_norm, silu": lambda x, y, u, v: F.silu(batch_norm(3)(x, y, u, v)) * y + F.silu(F.batch_norm(y, None, None, None, None, True)),
     "batch_norm, silu 2-D": lambda x, y, u, v: F.silu(F.batch_norm(u[0], None, None, v[0, 0], v[0, 1], True)) * v[1],
+    "batch_norm, gelu and others": lambda x, y, u, v: F.gelu(batch_norm(1)(x, y, u, v), approximate="tanh") * F.hardswish(
+        batch_norm(2)(y, x, v, u)) + F.elu(batch_norm(1)(y, y, u, v), 0.5) * F.leaky_relu(batch_norm(1)(x, x, v, u), 0.2),
     "softmax": lambda x, y, u, v: x.softmax(1) * y + y.softmax(-1) * x + (x * y).softmax(2) * 3,
     "softmax 3-D": lambda x, y, u, v: u.softmax(-1) * v + (v * 2).softmax(1) * u + (u + v).softmax(0),
     "layer_norm": lambda x, y, u, v: F.layer_norm(u, [5], v[0, 0], v[1, 1]) + F.layer_norm(v, [24, 5]) * u,
