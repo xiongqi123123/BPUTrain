@@ -18,7 +18,7 @@ Averages over 5 sets of random initial weights:
 | | Time to 97% | 5 epochs (585 steps) | Accuracy after 5 epochs | CPU used |
 | --- | --- | --- | --- | --- |
 | CPU: RDK S600, 18 cores | 7.96 s | 11.71 s | 97.74% | 15.9 cores |
-| **BPU: RDK S600, 4 BPU cores** | **0.67 s** | **0.99 s** | 97.74% | 1.6 cores |
+| **BPU: RDK S600, 4 BPU cores** | **0.62 s** | **0.92 s** | 97.74% | 1.8 cores |
 | GPU: one NVIDIA A800 80GB | 0.31 s | 0.45 s | 97.75% | 1.0 core |
 
 The CPU and GPU run PyTorch in f32. Times include batch preparation but not the test after each epoch; the GPU has its data in GPU memory beforehand.
