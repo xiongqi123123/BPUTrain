@@ -9,6 +9,7 @@ from .mac import WIDEST, after, floor, int8, mac, product, quantized, relative, 
 from .window import forward, pair, shifted, weave
 
 ROW = 4096  # dL/dw: pixels per product. Shorter: more partial sums in memory, and hbdk4 fails on some shapes
+MOST = 16384  # ... of a single image. b30.conv2d takes no more channels in each of several groups
 # dL/dw: the windows, kh * kw times as large as x, could be ready long before d. If they do not fit into L2 until then, next
 # to the result in f16, they go to DDR and back, 25 ns per KB each way, so they wait for d. Small ones fill the gaps of other
 # work and should not: with half of L2 as the limit, 1.2 MB do not wait (a CNN would take 5% longer), 3.5 MB do (13% less)
@@ -80,9 +81,14 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
     q = hbir.concat(shifted(qx, *forward(*window), stride), 3)
     if groups > 1:
         q = transpose(hbir.reshape(q, [parts * row, k, groups, c]), [0, 2, 1, 3])
-    q = hbir.reshape(transpose(hbir.reshape(q, [parts, row, groups * k * c])), [parts * groups, k * c, row])
-    dt = hbir.reshape(transpose(hbir.reshape(dt, [parts, row, o])), [parts * groups, o // groups, row])
-    g = product((dt, hbir.reshape(times(hbir.reshape(top, [parts, o, 1]), most), [parts * groups, o // groups, 1])), (q, None))
-    dw = hbir.reshape(hbir.reduce_sum(hbir.reshape(g, [parts, o, k * c]), [0]), w.type.shape)
+    cut = min(i for i in range(1, row + 1) if row % i == 0 and row // i <= MOST)
+    many, row = parts * cut, row // cut  # products
+    q = hbir.reshape(transpose(hbir.reshape(q, [many, row, groups * k * c])), [many * groups, k * c, row])
+    dt = hbir.reshape(transpose(hbir.reshape(dt, [many, row, o])), [many * groups, o // groups, row])
+    top = times(hbir.reshape(top, [parts, o, 1]), most)
+    if cut > 1:
+        top = hbir.concat([hbir.reshape(top, [parts, 1, o])] * cut, 1)
+    g = product((dt, hbir.reshape(top, [many * groups, o // groups, 1])), (q, None))
+    dw = hbir.reshape(hbir.reduce_sum(hbir.reshape(g, [many, o, k * c]), [0]), w.type.shape)
     db = hbir.reshape(hbir.reduce_sum(hbir.reduce_sum(d, [1, 2]), [0]), lift([o])) if mask[2] else None
     return dx, dw, db

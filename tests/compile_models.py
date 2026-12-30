@@ -157,6 +157,7 @@ MODELS = {  # model, input shape, batch, classes, momentum of SGD or an optimize
     "kernels": (Kernels, (2, 12, 16), 32, 5, 0.9),
     "windows": (windows, (3, 32, 32), 32, 10, 0.9),
     "cnn": (lambda: cnn((3, 32, 64, 128), 32, 10), (3, 32, 32), 64, 10, 0.9),
+    "large": (lambda: cnn((1, 8, 16), 136, 10), (1, 136, 136), 8, 10, ("SGD", dict(momentum=0.9, lr=0.003))),  # > 128 * 128 pixels
     "norm": (norm, (784,), 128, 10, 0.9),
     "resnet": (lambda: resnet((16, 32), 1), (3, 16, 16), 64, 10,
                ("SGD", dict(momentum=0.9, weight_decay=5e-3))),
