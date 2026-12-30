@@ -5,7 +5,12 @@ import torch
 from hbdk4.compiler.ops import hbir
 
 from .base import lift, op
+from .math import f32
 from .shape import _reshape, _shape, _whole
+
+# dL/dw adds up in f16 for this many ids per core, in f32 for more, which takes 1.2 ms longer with 32000 ids of 512 numbers.
+# The sum of an id that repeats 3600 times is off by 0.7% in f16, but 14000 times by 70%, as small numbers no longer count
+MOST = 4096
 
 
 def _rows(n):
@@ -37,4 +42,6 @@ def embedding_backward(n, d, _, count, padding, scale_grad_by_freq):
     d = hbir.reshape(_reshape(d, _shape(n.args[0]), flat), flat)
     if padding >= 0:
         d = hbir.where(hbir.equal(rows, np.full((1, 1), padding, np.int32)), np.zeros((1, 1), np.float16), d)
-    return hbir.reshape(hbir.scatter_nd(np.zeros((count, size), np.float16), rows, d, "add"), lift([count, size]))
+    wide = flat[0] > MOST
+    g = hbir.scatter_nd(np.zeros((count, size), np.float32 if wide else np.float16), rows, f32(d) if wide else d, "add")
+    return hbir.reshape(f32(g, wide=False) if wide else g, lift([count, size]))

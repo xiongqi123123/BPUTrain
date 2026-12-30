@@ -85,6 +85,7 @@ CASES = {
         2, 1)) * x[:, :2, :6, :2],
     "embedding of constants": lambda x, y, u, v: F.embedding(torch.arange(24) % 7, u[0], 3) * v + F.embedding(few[:1], v[0]) + (
         F.embedding(few[2:, None], v[1]).sum(0)),
+    "embedding of a frequent id": lambda x, y, u, v: F.embedding(torch.zeros(16384, dtype=torch.long), v[0]).sum(0) * u / 99,
     "ids": lambda x, y, u, v, ids: u[:, :7].masked_fill(ids[..., None] == 2049, 2) * (ids.t()[:4, :1, None] > 2048) + (
         v[:, :7] * (ids != ids[:, :1])[..., None]),
     "bmm": lambda x, y, u, v: u @ v.transpose(1, 2),
