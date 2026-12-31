@@ -28,7 +28,7 @@ struct Model {
   hbDNNHandle_t handle = nullptr;
   std::vector<std::string> in, out;
   std::map<std::string, hbDNNTensorProperties> prop;
-  std::vector<hbUCPTaskHandle_t> last;  // the previous tasks, see Trainer::run
+  std::vector<hbUCPTaskHandle_t> last[2];  // the previous tasks, of grad for each slot of Trainer, see Trainer::submit
   std::vector<std::array<std::vector<hbDNNTensor>, 2>> tensors[4];  // [cur + 2 * slot of Trainer][core]: inputs, outputs
 
   void load(const char *path) {
@@ -162,11 +162,12 @@ struct Trainer {
   void release() {
     if (drawing.valid()) drawing.wait();
     if (running)
-      for (auto t : running->last) hbUCPWaitTaskDone(t, 0);
-    for (auto *m : models()) {
-      for (auto t : m->last) hbUCPReleaseTask(t);
-      m->last.clear();
-    }
+      for (auto t : last(*running)) hbUCPWaitTaskDone(t, 0);
+    for (auto *m : models())
+      for (auto &tasks : m->last) {
+        for (auto t : tasks) hbUCPReleaseTask(t);
+        tasks.clear();
+      }
     for (auto &m : mem)
       if (m.second.virAddr) hbUCPFree(&m.second);
     mem.clear();
@@ -203,6 +204,8 @@ struct Trainer {
     return part(buffer(n[0], next), at);
   }
 
+  std::vector<hbUCPTaskHandle_t> &last(Model &m) { return m.last[&m == &grad ? slot : 0]; }
+
   void run(Model &m) {
     submit(m);
     wait();
@@ -233,9 +236,10 @@ struct Trainer {
       else if (task) hbUCPReleaseTask(task);
     }
     // Releasing a task unmaps its buffers from the BPU unless another task still holds them. Mapping them anew for
-    // every step costs up to 4 ms, so tasks are kept until the next ones hold them. This also uses the time to wait.
-    for (auto t : m.last) hbUCPReleaseTask(t);
-    m.last = tasks;
+    // every step costs up to 4 ms, so tasks are kept until the next ones with the same buffers, which for x, y0, y1, ...
+    // are those of the same slot. This also uses the time to wait.
+    for (auto t : last(m)) hbUCPReleaseTask(t);
+    last(m) = tasks;
     running = &m;
     if (code) {
       try { wait(); } catch (...) {}
@@ -249,7 +253,7 @@ struct Trainer {
     Model &m = *running;
     running = nullptr;
     int32_t code = 0;
-    for (auto t : m.last)
+    for (auto t : last(m))
       if (int32_t e = hbUCPWaitTaskDone(t, 0)) code = e;
     check(code, "BPU task");
     const auto &result = this->result(m);
