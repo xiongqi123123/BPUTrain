@@ -17,8 +17,9 @@ ROW = 4096  # dL/dw: pixels per product. Shorter: more partial sums in memory, a
 MOST = 16384  # ... of a single image. b30.conv2d takes no more channels in each of several groups
 # dL/dw: the windows, kh * kw times as large as x, could be ready long before d. If they do not fit into L2 until then, next
 # to the result in f16, they go to DDR and back, 25 ns per KB each way, so they wait for d. Small ones fill the gaps of other
-# work and should not: with half of L2 as the limit, 1.2 MB do not wait (a CNN would take 5% longer), 3.5 MB do (13% less)
-ROOM = min(t.l2m for t in TARGETS.values()) * 2**20 // 2
+# work and should not: with a quarter of L2 as the limit, a small detector takes 3% less time than with half of it, and 1.6%
+# less than if all of them wait
+L2 = min(t.l2m for t in TARGETS.values()) * 2**20
 
 
 def _conv(x, w, first, size, stride, dilation, groups, turned=False):
@@ -131,7 +132,7 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
     dt = halves(d, factor, 3) if fine > 1 else int8(d, factor)
     top = hbir.reshape(times(top, most), [parts, 1, 1, o])
     spread = b * pixels * k * groups * c
-    turns = min(t for t in range(1, parts + 1) if parts % t == 0 and (t == parts or spread // t <= 2 * ROOM))
+    turns = min(t for t in range(1, parts + 1) if parts % t == 0 and (t == parts or spread // t <= L2))
     cut = min(i for i in range(1, images * pixels + 1) if images * pixels % i == 0 and images * pixels // i <= MOST)
     parts, row = parts // turns, images * pixels // cut
     many = parts * cut  # products per turn
@@ -143,7 +144,7 @@ def convolution_backward(n, d, x, w, bias, stride, padding, dilation, transposed
             return hbir.slice(v, begin=[turn * n, *[0] * len(rest)], end=[turn * n + n, *rest], step=[1] * (1 + len(rest)))
 
         dn, tn, xn = (take(v) if turns > 1 else v for v in (dt, top, qx))
-        if spread + 2 * o * k * c > ROOM:
+        if spread + 2 * o * k * c > L2 // 4:
             xn = after(xn, dn)
         q = windows(xn, *([e * i - p for i in range(s)] for e, p, s in zip(dilation, padding, kernel)), size, stride)
         if groups > 1:
